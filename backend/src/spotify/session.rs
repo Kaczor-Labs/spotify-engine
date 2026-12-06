@@ -5,7 +5,7 @@
 use super::transport::NativeApi;
 use crate::private::private_dir;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_DEVICE_NAME: &str = "Spotify Engine";
 
@@ -39,6 +39,7 @@ fn get_default_cache_path() -> Option<PathBuf> {
 fn clear_cached_streaming_credentials(path: &Option<PathBuf>) {
     if let Some(path) = path {
         let _ = std::fs::remove_file(path.join("credentials.json"));
+        let _ = std::fs::remove_file(path.join("pending/credentials.json"));
     }
 }
 use super::player::Observer;
@@ -70,7 +71,7 @@ impl SpotifySession {
     /// The connect-state observer, registered on first use.
     pub async fn observer(&self) -> Result<Arc<Observer>> {
         self.observer
-            .get_or_try_init(|| Observer::start(&self.session))
+            .get_or_try_init(|| recycle_on_failure(&self.session, Observer::start(&self.session)))
             .await
             .cloned()
     }
@@ -87,6 +88,20 @@ impl SpotifySession {
     pub fn country(&self) -> String {
         self.session.country()
     }
+}
+
+/// librespot's dealer starts once per session, so a failed observer start
+/// retires the session and the next request connects a fresh one.
+async fn recycle_on_failure<T>(
+    session: &Session,
+    start: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let started = start.await;
+    if started.is_err() {
+        session.dealer().close().await;
+        session.shutdown();
+    }
+    started
 }
 
 /// Why there is no session.
@@ -219,12 +234,34 @@ fn may_connect(last_failure: Option<Instant>, now: Instant) -> bool {
     last_failure.is_none_or(|at| now.duration_since(at) >= RETRY_AFTER_FAILURE)
 }
 
+/// librespot exits the process for a non-Premium account (`check_catalogue`),
+/// so during a connect the login waits in `pending`. It moves back only for a
+/// Premium account or a failed connect, and a crash leaves no login behind.
+fn hold_login(path: &Path, pending: &Path) {
+    let _ = std::fs::remove_file(pending.join("credentials.json"));
+    let _ = std::fs::rename(
+        path.join("credentials.json"),
+        pending.join("credentials.json"),
+    );
+}
+
+fn keep_login(pending: &Path, path: &Path) -> Result<()> {
+    let file = path.join("credentials.json");
+    std::fs::rename(pending.join("credentials.json"), &file)?;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 /// Connects with `credentials`, or with the cached login when `None`.
 async fn connect(credentials: Option<Credentials>) -> Result<Connected> {
     let cache_path = get_default_cache_path();
-    if let (Some(config), Some(path)) = (CONFIG.get(), cache_path.as_ref()) {
+    let pending = cache_path.as_ref().map(|path| path.join("pending"));
+    if let (Some(config), Some(path), Some(pending)) =
+        (CONFIG.get(), cache_path.as_ref(), pending.as_ref())
+    {
         private_dir(&config.state_dir)?;
         private_dir(path)?;
+        private_dir(pending)?;
     }
     let cache = Cache::new(cache_path.clone(), None, None, None)?;
     let Some(credentials) = credentials.or_else(|| cache.credentials()) else {
@@ -232,18 +269,20 @@ async fn connect(credentials: Option<Credentials>) -> Result<Connected> {
     };
     let session = Session::new(
         librespot_core::config::SessionConfig::default(),
-        Some(cache),
+        Some(Cache::new(pending.clone(), None, None, None)?),
     );
-    tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
-        .await
-        .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
-
-    if let Some(path) = cache_path {
-        std::fs::set_permissions(
-            path.join("credentials.json"),
-            std::fs::Permissions::from_mode(0o600),
-        )?;
+    let paths = cache_path.as_deref().zip(pending.as_deref());
+    if let Some((path, pending)) = paths {
+        hold_login(path, pending);
     }
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true)).await;
+    if !matches!(connected, Ok(Ok(()))) {
+        if let Some((path, pending)) = paths {
+            let _ = keep_login(pending, path);
+        }
+    }
+    connected.map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
+
     let started = Instant::now();
     while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -256,6 +295,9 @@ async fn connect(credentials: Option<Credentials>) -> Result<Connected> {
         );
         session.shutdown();
         return Ok(Connected::NotPremium);
+    }
+    if let Some((path, pending)) = paths {
+        keep_login(pending, path)?;
     }
     info!("Spotify session connected ({})", session.country());
     Ok(Connected::Session(SpotifySession {
@@ -311,6 +353,40 @@ mod tests {
             install(&mut slot, Ok(Connected::NoLogin)).err(),
             Some(Unavailable::NoLogin)
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_observer_start_retires_the_session() {
+        let session = Session::new(librespot_core::config::SessionConfig::default(), None);
+        let started =
+            recycle_on_failure(&session, async { Err::<(), _>(anyhow!("register failed")) });
+        assert!(started.await.is_err());
+        assert!(session.is_invalid());
+    }
+
+    #[test]
+    fn a_login_stays_off_disk_until_the_account_is_premium() {
+        let root =
+            std::env::temp_dir().join(format!("spotify-engine-login-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (path, pending) = (root.join("oauth"), root.join("oauth/pending"));
+        let cached = |dir: &Path| Cache::new(Some(dir), None, None, None).unwrap();
+        let login = Credentials::with_password("user", "secret");
+        cached(&path).save_credentials(&login);
+        cached(&pending).save_credentials(&Credentials::with_password("stale", "old"));
+
+        hold_login(&path, &pending);
+        assert_eq!(cached(&path).credentials(), None);
+        assert_eq!(cached(&pending).credentials(), Some(login.clone()));
+
+        keep_login(&pending, &path).unwrap();
+        assert_eq!(cached(&path).credentials(), Some(login));
+        let mode = std::fs::metadata(path.join("credentials.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
