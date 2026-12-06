@@ -7,7 +7,6 @@ use super::json;
 use super::metadata::get_many;
 use super::router::{Paging, api_error, query_value};
 use super::session::SpotifySession;
-use librespot_core::error::ErrorKind;
 use librespot_metadata::{Album, Episode, Show};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -30,6 +29,99 @@ const RESULT_TTL: Duration = Duration::from_secs(15);
 const MAX_LIMIT: usize = 50;
 
 static WORKING_HASH: AtomicUsize = AtomicUsize::new(0);
+static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+const MAX_OVERRIDE_HASHES: usize = 16;
+const MAX_HASHES_FILE_BYTES: u64 = 64 * 1024;
+
+/// Hashes of a `--hashes-file`: `{"searchDesktop": ["<sha256 hex>", ...]}`.
+fn parse_hashes(text: &str) -> anyhow::Result<Vec<String>> {
+    let file: Value = serde_json::from_str(text)?;
+    let listed = file["searchDesktop"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("expected {{\"searchDesktop\": [\"<hash>\", ...]}}"))?;
+    if listed.is_empty() || listed.len() > MAX_OVERRIDE_HASHES {
+        anyhow::bail!("expected 1 to {MAX_OVERRIDE_HASHES} searchDesktop hashes");
+    }
+    listed
+        .iter()
+        .map(|hash| {
+            hash.as_str()
+                .filter(|hash| {
+                    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .map(str::to_ascii_lowercase)
+                .ok_or_else(|| anyhow::anyhow!("a hash must be 64 hex digits"))
+        })
+        .collect()
+}
+
+/// The hashes to try in order: the override file first, then the built-in ones.
+fn candidates(overrides: &[String]) -> Vec<String> {
+    let mut hashes: Vec<String> = Vec::new();
+    for hash in overrides
+        .iter()
+        .map(String::as_str)
+        .chain(SEARCH_DESKTOP_HASHES.iter().copied())
+    {
+        if !hashes.iter().any(|known| known == hash) {
+            hashes.push(hash.to_string());
+        }
+    }
+    hashes
+}
+
+/// Loads `--hashes-file` once at startup, so a rotated hash needs no new build.
+pub fn read_hashes_file(path: &std::path::Path) -> anyhow::Result<()> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_HASHES_FILE_BYTES + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|error| anyhow::anyhow!("could not read {}: {error}", path.display()))?;
+    if text.len() as u64 > MAX_HASHES_FILE_BYTES {
+        anyhow::bail!("{} is larger than 64 KiB", path.display());
+    }
+    let overrides = parse_hashes(&text)
+        .map_err(|error| anyhow::anyhow!("{} is not a hashes file: {error}", path.display()))?;
+    let _ = HASHES.set(candidates(&overrides));
+    Ok(())
+}
+
+fn hashes() -> &'static [String] {
+    HASHES.get_or_init(|| candidates(&[]))
+}
+
+/// Asks `query` with each hash from `start` on. Spotify answers a retired hash
+/// with HTTP 412; only then the next hash is tried.
+async fn rotate<F, Fut>(
+    hashes: &[String],
+    start: usize,
+    mut query: F,
+) -> anyhow::Result<(usize, Value)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, librespot_core::Error>>,
+{
+    for step in 0..hashes.len() {
+        let index = (start + step) % hashes.len();
+        match query(hashes[index].clone()).await {
+            Ok(answer) if answer["data"]["searchV2"].is_object() => {
+                return Ok((index, answer["data"]["searchV2"].clone()));
+            }
+            Ok(answer) => log::warn!("searchDesktop gave no result: {}", answer["errors"]),
+            Err(error) if error.kind == librespot_core::error::ErrorKind::FailedPrecondition => {
+                log::warn!("searchDesktop hash {} is retired", &hashes[index][..8]);
+            }
+            Err(error) => return Err(super::router::upstream_error(error)),
+        }
+    }
+    Err(api_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Search is unavailable: every known searchDesktop hash is retired",
+    ))
+}
 
 type Cache = HashMap<(String, usize, usize), (Value, Instant)>;
 
@@ -80,38 +172,19 @@ async fn search_v2(
       "includeLocalConcertsField": false,
       "includeAuthors": false,
     });
-    let start = WORKING_HASH.load(Ordering::Relaxed);
-    for step in 0..SEARCH_DESKTOP_HASHES.len() {
-        let index = (start + step) % SEARCH_DESKTOP_HASHES.len();
-        match session
-            .api()
-            .pathfinder_query(
-                "searchDesktop",
-                SEARCH_DESKTOP_HASHES[index],
-                variables.clone(),
-            )
-            .await
-        {
-            Ok(answer) if answer["data"]["searchV2"].is_object() => {
-                WORKING_HASH.store(index, Ordering::Relaxed);
-                let result = answer["data"]["searchV2"].clone();
-                cache.insert(key, (result.clone(), Instant::now()));
-                return Ok(result);
-            }
-            Ok(answer) => log::warn!("searchDesktop gave no result: {}", answer["errors"]),
-            Err(e) if e.kind == ErrorKind::FailedPrecondition => {
-                log::warn!(
-                    "searchDesktop hash {} is retired",
-                    &SEARCH_DESKTOP_HASHES[index][..8]
-                );
-            }
-            Err(e) => return Err(super::router::upstream_error(e)),
+    let api = session.api();
+    let (index, result) = rotate(hashes(), WORKING_HASH.load(Ordering::Relaxed), |hash| {
+        let variables = variables.clone();
+        let api = &api;
+        async move {
+            api.pathfinder_query("searchDesktop", &hash, variables)
+                .await
         }
-    }
-    Err(api_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Search is unavailable: every known searchDesktop hash is retired",
-    ))
+    })
+    .await?;
+    WORKING_HASH.store(index, Ordering::Relaxed);
+    cache.insert(key, (result.clone(), Instant::now()));
+    Ok(result)
 }
 
 fn uris(section: &Value, pointer: &str) -> Vec<String> {
@@ -260,6 +333,101 @@ mod tests {
         );
         assert_eq!(search_term("isrc:USRC17607839"), "USRC17607839");
         assert_eq!(search_term("  bonobo  "), "bonobo");
+    }
+
+    fn hash(digit: char) -> String {
+        digit.to_string().repeat(64)
+    }
+
+    #[test]
+    fn a_hashes_file_lists_searchdesktop_hashes() {
+        let text = format!(r#"{{"searchDesktop":["{}","{}"]}}"#, hash('a'), hash('B'));
+        assert_eq!(parse_hashes(&text).unwrap(), vec![hash('a'), hash('b')]);
+        for bad in [
+            "[]".to_string(),
+            "{}".to_string(),
+            r#"{"searchDesktop":[]}"#.to_string(),
+            r#"{"searchDesktop":["abc"]}"#.to_string(),
+            r#"{"searchDesktop":[7]}"#.to_string(),
+            format!(r#"{{"searchDesktop":["{}"]}}"#, hash('g')),
+            format!(
+                r#"{{"searchDesktop":[{}]}}"#,
+                vec![format!(r#""{}""#, hash('a')); MAX_OVERRIDE_HASHES + 1].join(",")
+            ),
+        ] {
+            assert!(parse_hashes(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn override_hashes_come_first_and_the_built_in_ones_stay_as_fallback() {
+        let merged = candidates(&[hash('a'), SEARCH_DESKTOP_HASHES[2].to_string()]);
+        assert_eq!(merged.len(), 1 + SEARCH_DESKTOP_HASHES.len());
+        assert_eq!(merged[0], hash('a'));
+        assert_eq!(merged[1], SEARCH_DESKTOP_HASHES[2]);
+        assert_eq!(merged[2], SEARCH_DESKTOP_HASHES[0]);
+        assert_eq!(candidates(&[]).len(), SEARCH_DESKTOP_HASHES.len());
+    }
+
+    #[tokio::test]
+    async fn a_retired_hash_answers_412_and_the_next_one_is_tried() {
+        let hashes = vec![hash('a'), hash('b'), hash('c')];
+        let asked = std::sync::Mutex::new(Vec::new());
+        let found = rotate(&hashes, 0, |hash| {
+            asked.lock().unwrap().push(hash.clone());
+            let retired = hash.starts_with('a');
+            async move {
+                if retired {
+                    Err(librespot_core::Error::failed_precondition("HTTP 412"))
+                } else {
+                    Ok(json!({ "data": { "searchV2": { "tracksV2": {} } } }))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(found.0, 1, "the working hash is remembered");
+        assert!(found.1["tracksV2"].is_object());
+        assert_eq!(*asked.lock().unwrap(), vec![hash('a'), hash('b')]);
+
+        let from_second = rotate(&hashes, 4, |hash| async move {
+            Ok(json!({ "data": { "searchV2": { "hash": hash } } }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(from_second.0, 1, "the start index wraps around");
+    }
+
+    #[tokio::test]
+    async fn search_reports_when_every_hash_is_retired() {
+        let hashes = vec![hash('a'), hash('b')];
+        let error = rotate(&hashes, 0, |_| async {
+            Err(librespot_core::Error::failed_precondition("HTTP 412"))
+        })
+        .await
+        .unwrap_err();
+        let refusal = error
+            .downcast_ref::<crate::spotify::SpotifyApiError>()
+            .unwrap();
+        assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.to_string().contains("retired"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn another_failure_is_not_taken_for_a_retired_hash() {
+        let hashes = vec![hash('a'), hash('b')];
+        let mut calls = 0;
+        let error = rotate(&hashes, 0, |_| {
+            calls += 1;
+            async { Err(librespot_core::Error::unauthenticated("HTTP 401")) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        let refusal = error
+            .downcast_ref::<crate::spotify::SpotifyApiError>()
+            .unwrap();
+        assert_eq!(refusal.status, StatusCode::UNAUTHORIZED);
     }
 
     #[test]

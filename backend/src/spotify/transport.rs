@@ -257,6 +257,15 @@ impl NativeApi {
             .await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
+    /// The dealer connection of the observer, when one is registered. A
+    /// command to a device the caller named is sent without it.
+    fn connection_header(&self, headers: &mut HeaderMap) -> Result<(), Error> {
+        let id = self.session.connection_id();
+        if !id.is_empty() {
+            headers.insert("x-spotify-connection-id", id.parse()?);
+        }
+        Ok(())
+    }
     pub async fn send_player_command(
         &self,
         target: &str,
@@ -271,10 +280,7 @@ impl NativeApi {
         let body = json!({"command":command,"connection_type":"wlan","intent_id":id}).to_string();
         let mut headers = HeaderMap::new();
         headers.insert(http::header::CONTENT_TYPE, "application/json".parse()?);
-        headers.insert(
-            "x-spotify-connection-id",
-            self.session.connection_id().parse()?,
-        );
+        self.connection_header(&mut headers)?;
         self.request(
             &Method::POST,
             &format!(
@@ -297,10 +303,7 @@ impl NativeApi {
             http::header::CONTENT_TYPE,
             "application/x-protobuf".parse()?,
         );
-        headers.insert(
-            "x-spotify-connection-id",
-            self.session.connection_id().parse()?,
-        );
+        self.connection_header(&mut headers)?;
         self.request(
             &Method::PUT,
             &format!(

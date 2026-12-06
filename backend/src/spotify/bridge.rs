@@ -1,7 +1,6 @@
 //! Private stdio bridge. The shell owns its lifetime; no network listener or
 //! authentication tokens are exposed to other local applications.
 use super::{SpotifyApiError, device_login::PendingLogin, router, session};
-use crate::config::BackendConfig;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -171,11 +170,30 @@ fn resolve_pages(value: &mut Value, path: &str, query: &[(&str, String)]) {
         _ => {}
     }
 }
-pub async fn serve(config: BackendConfig) -> Result<()> {
-    session::configure(config);
+/// How the bridge runs for one host.
+pub struct Options {
+    pub session: session::SessionConfig,
+    /// Exit after this long with no request in flight; zero never exits.
+    pub idle_timeout: Duration,
+}
+
+pub async fn serve(options: Options) -> Result<()> {
+    session::configure(options.session);
+    serve_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        options.idle_timeout,
+    )
+    .await
+}
+
+async fn serve_io<R, W>(input: R, mut output: W, idle_timeout: Duration) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (tx, mut rx) = mpsc::channel::<Value>(32);
     let writer = tokio::spawn(async move {
-        let mut output = tokio::io::stdout();
         while let Some(message) = rx.recv().await {
             let mut bytes = serde_json::to_vec(&message)?;
             bytes.push(b'\n');
@@ -184,14 +202,25 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    let mut input = input.lines();
     let mut jobs = JoinSet::new();
     let mut aborts = std::collections::HashMap::<u64, tokio::task::AbortHandle>::new();
+    let idle = |from: tokio::time::Instant| from + idle_timeout;
+    let mut idle_at = idle(tokio::time::Instant::now());
     loop {
         let line = tokio::select! {
             line = input.next_line() => line?,
-            _ = jobs.join_next(), if !jobs.is_empty() => continue,
+            _ = jobs.join_next(), if !jobs.is_empty() => {
+                idle_at = idle(tokio::time::Instant::now());
+                continue;
+            }
+            // A host that forgot to close stdin must not keep the session alive.
+            _ = tokio::time::sleep_until(idle_at), if !idle_timeout.is_zero() && jobs.is_empty() => {
+                log::info!("no request for {}s; exiting", idle_timeout.as_secs());
+                break;
+            }
         };
+        idle_at = idle(tokio::time::Instant::now());
         let Some(line) = line else {
             break;
         };
@@ -274,6 +303,56 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bridge(idle_timeout: u64) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let (host, engine) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(engine);
+        let served = tokio::spawn(serve_io(
+            BufReader::new(read),
+            write,
+            Duration::from_secs(idle_timeout),
+        ));
+        (host, served)
+    }
+
+    async fn exits_within(seconds: u64, served: tokio::task::JoinHandle<Result<()>>) {
+        tokio::time::timeout(Duration::from_secs(seconds), served)
+            .await
+            .expect("the bridge must exit")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_bridge_exits_cleanly_while_stdin_stays_open() {
+        let (host, served) = bridge(300);
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(!served.is_finished(), "still inside the idle window");
+        exits_within(2, served).await;
+        drop(host);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_restarts_the_idle_window() {
+        let (mut host, served) = bridge(300);
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        host.write_all(b"not json\n").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(!served.is_finished(), "the request restarted the window");
+        exits_within(2, served).await;
+        let mut reply = String::new();
+        BufReader::new(host).read_line(&mut reply).await.unwrap();
+        assert!(reply.contains(r#""status":400"#), "{reply}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_idle_timeout_waits_for_stdin_to_close() {
+        let (host, served) = bridge(0);
+        tokio::time::sleep(Duration::from_secs(86_400)).await;
+        assert!(!served.is_finished(), "zero disables the idle exit");
+        drop(host);
+        exits_within(1, served).await;
+    }
     #[test]
     fn a_refused_login_keeps_its_status() {
         use session::Unavailable::{NoLogin, NotPremium, Offline};

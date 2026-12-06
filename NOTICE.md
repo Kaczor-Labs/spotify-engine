@@ -12,9 +12,13 @@ Copyright (c) 2026 Omarchy Spotify contributors
 
 ## librespot
 
-The engine links [librespot](https://github.com/librespot-org/librespot) through the commit-pinned fork [stappmus/librespot](https://github.com/stappmus/librespot), MIT License.
+The binary links the `librespot-core`, `librespot-metadata` and `librespot-protocol` crates of [librespot](https://github.com/librespot-org/librespot) at the commit pinned in `backend/Cargo.toml`, MIT License. No playback crate is linked.
 
 Copyright (c) 2015 Paul Lietar
+
+## Spotify Soloist
+
+Spotify Soloist is Spotify's own software. It is not part of this repository and is not redistributed by it. `soloist ensure` downloads it from Spotify's server onto the user's machine, where Spotify's terms for Soloist apply. Its third-party licenses ship inside each downloaded build as `THIRD_PARTY_LICENSES.txt`.
 
 ## Other Rust dependencies
 

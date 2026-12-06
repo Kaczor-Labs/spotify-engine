@@ -3,25 +3,47 @@
 //! use from the cached login.
 
 use super::transport::NativeApi;
-use crate::config::BackendConfig;
+use crate::private::private_dir;
 use std::os::unix::fs::PermissionsExt;
-static CONFIG: OnceLock<BackendConfig> = OnceLock::new();
-pub fn configure(config: BackendConfig) {
+use std::path::PathBuf;
+
+pub const DEFAULT_DEVICE_NAME: &str = "Spotify Engine";
+
+/// Where the reusable login of this device lives, and how the session names
+/// itself to Spotify.
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub state_dir: PathBuf,
+    pub device_name: String,
+}
+static CONFIG: OnceLock<SessionConfig> = OnceLock::new();
+pub fn configure(config: SessionConfig) {
     let _ = CONFIG.set(config);
 }
-fn get_default_cache_path() -> Option<std::path::PathBuf> {
-    CONFIG.get().map(|c| c.credentials_root.join("oauth"))
+pub fn device_name() -> &'static str {
+    CONFIG
+        .get()
+        .map_or(DEFAULT_DEVICE_NAME, |config| config.device_name.as_str())
 }
-fn clear_cached_streaming_credentials(path: &Option<std::path::PathBuf>) {
+/// A device name Spotify accepts: 1 to 64 printable characters.
+pub fn valid_device_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+        anyhow::bail!("the device name must contain 1 to 64 printable characters");
+    }
+    Ok(name.to_string())
+}
+fn get_default_cache_path() -> Option<PathBuf> {
+    CONFIG.get().map(|c| c.state_dir.join("oauth"))
+}
+fn clear_cached_streaming_credentials(path: &Option<PathBuf>) {
     if let Some(path) = path {
         let _ = std::fs::remove_file(path.join("credentials.json"));
     }
 }
 use super::player::Observer;
 use anyhow::{Result, anyhow};
-use librespot_core::{
-    authentication::Credentials, cache::Cache, config::SessionConfig, session::Session,
-};
+use librespot_core::{authentication::Credentials, cache::Cache, session::Session};
 use log::{info, warn};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,6 +73,11 @@ impl SpotifySession {
             .get_or_try_init(|| Observer::start(&self.session))
             .await
             .cloned()
+    }
+
+    /// The observer when an earlier request already registered it.
+    pub fn started_observer(&self) -> Option<Arc<Observer>> {
+        self.observer.get().cloned()
     }
 
     pub fn username(&self) -> String {
@@ -195,20 +222,18 @@ fn may_connect(last_failure: Option<Instant>, now: Instant) -> bool {
 /// Connects with `credentials`, or with the cached login when `None`.
 async fn connect(credentials: Option<Credentials>) -> Result<Connected> {
     let cache_path = get_default_cache_path();
-    if let Some(path) = cache_path.as_ref() {
-        std::fs::create_dir_all(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    if let (Some(config), Some(path)) = (CONFIG.get(), cache_path.as_ref()) {
+        private_dir(&config.state_dir)?;
+        private_dir(path)?;
     }
     let cache = Cache::new(cache_path.clone(), None, None, None)?;
-    let Some(credentials) = credentials.or_else(|| cache.credentials()).or_else(|| {
-        CONFIG
-            .get()
-            .and_then(|c| crate::engine::load_credentials(&c.credentials_root, &c.cache_root).ok())
-    }) else {
+    let Some(credentials) = credentials.or_else(|| cache.credentials()) else {
         return Ok(Connected::NoLogin);
     };
-    let config = SessionConfig::default();
-    let session = Session::new(config, Some(cache));
+    let session = Session::new(
+        librespot_core::config::SessionConfig::default(),
+        Some(cache),
+    );
     tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
         .await
         .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
@@ -286,6 +311,15 @@ mod tests {
             install(&mut slot, Ok(Connected::NoLogin)).err(),
             Some(Unavailable::NoLogin)
         );
+    }
+
+    #[test]
+    fn a_device_name_is_trimmed_and_bounded() {
+        assert_eq!(valid_device_name("  Kitchen ").unwrap(), "Kitchen");
+        assert_eq!(device_name(), DEFAULT_DEVICE_NAME);
+        assert!(valid_device_name(" ").is_err());
+        assert!(valid_device_name(&"x".repeat(65)).is_err());
+        assert!(valid_device_name("a\nb").is_err());
     }
 
     #[test]

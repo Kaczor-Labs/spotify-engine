@@ -1,211 +1,247 @@
-mod config;
-#[cfg(target_os = "macos")]
-mod coreaudio_sink;
-mod engine;
-mod failure;
 #[cfg(target_os = "linux")]
 mod mpris;
-mod protocol;
-mod socket;
+mod private;
+mod soloist;
 mod spotify;
-mod state;
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use protocol::{BackendState, Lifecycle};
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    sync::watch,
-};
+use clap::{Args, Parser, Subcommand};
 
-use crate::{config::BackendConfig, state::StateStore};
-
-/// Long enough for Spirc to tell Spotify this device is leaving.
-const GOODBYE: std::time::Duration = std::time::Duration::from_millis(500);
+const ONE_YEAR_SECS: i64 = 31_536_000;
 
 #[derive(Debug, Parser)]
-#[command(version, about)]
+#[command(version, about, arg_required_else_help = true)]
 struct Cli {
     /// Print notices for locally maintained third-party code.
-    #[arg(long, global = true)]
+    #[arg(long)]
     licenses: bool,
-    #[arg(long, global = true)]
-    config_path: Option<PathBuf>,
-    #[arg(long, global = true)]
-    socket_path: Option<PathBuf>,
-    /// Override the configured Connect device name (useful for parallel A/B testing).
-    #[arg(long, global = true)]
-    device_name: Option<String>,
-    /// Stop when standard input closes, so the daemon never outlives the app that launched it.
-    #[arg(long, global = true)]
-    exit_with_host: bool,
     #[command(subcommand)]
     action: Option<Action>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Serve native login and browsing over private stdin/stdout.
-    Session,
-    /// Validate configuration without connecting to Spotify.
-    Check,
-    /// Authorize local playback and store a private reusable credential.
-    Authenticate {
-        /// Accepted for older launch scripts; device login uses no callback port.
-        #[arg(long, default_value_t = 8000)]
-        oauth_port: u16,
+    /// Print the version.
+    Version,
+    /// Install, verify and renew the official Spotify Soloist player.
+    #[command(subcommand)]
+    Soloist(SoloistAction),
+    /// Serve login, search, library and remote control as JSON lines on stdin and stdout.
+    Session(SessionArgs),
+    /// Publish a running Soloist as an MPRIS2 player on the session D-Bus.
+    #[cfg(target_os = "linux")]
+    Mpris(MprisArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum SoloistAction {
+    /// Make sure a verified, unexpired Soloist build is installed.
+    Ensure {
+        /// Private directory that holds the builds [default: the user's data directory]
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Only report; download and change nothing.
+        #[arg(long, conflicts_with = "launch")]
+        check_only: bool,
+        /// Record that the host starts the build now, so `soloist exited` can spot an early crash.
+        #[arg(long)]
+        launch: bool,
+        /// Print the report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a Soloist API key from stdin and store it with `soloist setup-api-key`.
+    SetupKey {
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Soloist's own data directory [default: Soloist's default]
+        #[arg(long, value_name = "DIR")]
+        soloist_data_dir: Option<PathBuf>,
+    },
+    /// Report how the Soloist started after `ensure --launch` ended.
+    Exited {
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// The exit code, or the signal name systemd gives in `$EXIT_STATUS`.
+        #[arg(long, value_name = "STATUS", allow_hyphen_values = true)]
+        code: String,
+        #[arg(long)]
+        json: bool,
     },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
-    let daemon = cli.action.is_none();
-    let socket = cli
-        .socket_path
-        .clone()
-        .unwrap_or_else(config::default_socket_path);
-    match launch(cli).await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            let kind = error
-                .downcast_ref::<failure::Failure>()
-                .copied()
-                .unwrap_or(failure::Failure::Transient);
-            if daemon {
-                let _ = failure::record(&socket, kind);
-            }
-            if daemon {
-                eprintln!("Playback failed: {kind}");
-            } else {
-                eprintln!("{error:#}");
-            }
-            std::process::ExitCode::from(kind.exit_code())
-        }
-    }
+#[derive(Debug, Args)]
+struct SessionArgs {
+    /// Exit after this many seconds without a request; 0 waits for stdin to close.
+    #[arg(long, value_name = "SECS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(0..=ONE_YEAR_SECS as u64))]
+    idle_timeout: u64,
+    /// JSON file with newer `searchDesktop` hashes, tried before the built-in ones.
+    #[arg(long, value_name = "PATH")]
+    hashes_file: Option<PathBuf>,
+    /// Name this session shows to Spotify.
+    #[arg(long, value_name = "NAME", env = "SPOTIFY_ENGINE_DEVICE_NAME", default_value = spotify::DEFAULT_DEVICE_NAME)]
+    device_name: String,
+    /// Private directory that keeps this device's login [default: the user's state directory]
+    #[arg(long, value_name = "DIR", env = "SPOTIFY_ENGINE_STATE_DIR")]
+    state_dir: Option<PathBuf>,
 }
 
-async fn launch(cli: Cli) -> Result<()> {
+#[cfg(target_os = "linux")]
+#[derive(Debug, Args)]
+struct MprisArgs {
+    /// Soloist's WebSocket; only `ws://127.0.0.1:<port>` is accepted.
+    #[arg(long, value_name = "URL", conflicts_with = "soloist_data_dir")]
+    ws_url: Option<String>,
+    /// Soloist's data directory, which holds `ws.addr` and `ws.port` [default: Soloist's default]
+    #[arg(long, value_name = "DIR")]
+    soloist_data_dir: Option<PathBuf>,
+    /// Stop when stdin closes, so the bridge never outlives the process that started it.
+    #[arg(long)]
+    exit_with_host: bool,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the Tokio runtime starts");
+    let code = runtime.block_on(launch(cli)).unwrap_or_else(|error| {
+        eprintln!("{error:#}");
+        1
+    });
+    // Not a return: dropping the runtime would wait for Tokio's stdin thread,
+    // which sits in read() for as long as the host keeps the pipe open.
+    std::process::exit(code);
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs())
+}
+
+fn default_state_dir() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
+    Ok(base
+        .context("HOME is not set; pass --state-dir")?
+        .join("spotify-engine"))
+}
+
+async fn launch(cli: Cli) -> Result<i32> {
     if cli.licenses {
         println!("{}", spotify::LICENSE_NOTICE);
-        return Ok(());
+        return Ok(0);
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let config_path = cli.config_path.unwrap_or_else(config::default_config_path);
-    let mut config =
-        BackendConfig::load(&config_path).context(failure::Failure::InvalidConfiguration)?;
-    if let Some(device_name) = cli.device_name {
-        let device_name = device_name.trim();
-        if device_name.is_empty()
-            || device_name.len() > 64
-            || device_name.chars().any(char::is_control)
-        {
-            anyhow::bail!("device name override must contain 1 to 64 printable characters");
-        }
-        config.device_name = device_name.to_string();
-    }
-
     match cli.action {
-        Some(Action::Session) => return spotify::serve(config).await,
-        Some(Action::Check) => {
-            println!("{}", serde_json::to_string(&config.summary())?);
-            return Ok(());
+        None => Ok(2),
+        Some(Action::Version) => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            Ok(0)
         }
-        Some(Action::Authenticate { oauth_port }) => {
-            return engine::authenticate(&config, oauth_port).await;
-        }
-        None => {}
-    }
-
-    run(
-        config,
-        cli.socket_path.unwrap_or_else(config::default_socket_path),
-        cli.exit_with_host,
-    )
-    .await
-}
-
-async fn run(config: BackendConfig, socket_path: PathBuf, exit_with_host: bool) -> Result<()> {
-    let state = StateStore::new(BackendState::default());
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    if exit_with_host {
-        watch_host(shutdown_tx.clone());
-    }
-    let mut terminate = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
-    let mut requested_shutdown = shutdown_rx.clone();
-    let started = tokio::select! {
-        started = engine::start(config, state.clone()) => started,
-        _ = requested_shutdown.wait_for(|stop| *stop) => return Ok(()),
-        _ = terminate.recv() => return Ok(()),
-    };
-    let mut runtime = match started {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            state.update(|current| {
-                current.lifecycle = Lifecycle::Error;
-                current.error = error.to_string();
-                true
-            });
-            return Err(error);
-        }
-    };
-
-    let _socket_guard = socket::serve(
-        socket_path.clone(),
-        state.clone(),
-        runtime.commands.clone(),
-        shutdown_rx.clone(),
-    )
-    .await?;
-    failure::clear(&socket_path);
-    #[cfg(target_os = "linux")]
-    let mut mpris_task = tokio::spawn(mpris::serve(
-        state.clone(),
-        runtime.commands.clone(),
-        shutdown_tx.clone(),
-    ));
-    #[cfg(not(target_os = "linux"))]
-    let mut mpris_task = tokio::spawn(std::future::pending::<Result<()>>());
-
-    tokio::select! {
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("failed to wait for termination signal")?;
-        }
-        _ = terminate.recv() => {}
-        _ = requested_shutdown.wait_for(|stop| *stop) => {}
-        result = runtime.wait_done() => {
-            result.context("librespot engine stopped")?;
-            anyhow::bail!("librespot engine stopped unexpectedly");
-        }
-        result = &mut mpris_task => {
-            match result {
-                Ok(Ok(())) => anyhow::bail!("MPRIS server ended unexpectedly"),
-                Ok(Err(error)) => return Err(error).context("MPRIS server failed"),
-                Err(error) => return Err(error).context("MPRIS task failed"),
+        Some(Action::Soloist(action)) => soloist_action(action).await,
+        Some(Action::Session(args)) => {
+            if let Some(path) = &args.hashes_file {
+                spotify::read_hashes_file(path)?;
             }
+            spotify::serve(spotify::Options {
+                session: spotify::SessionConfig {
+                    state_dir: match args.state_dir {
+                        Some(dir) => dir,
+                        None => default_state_dir()?,
+                    },
+                    device_name: spotify::valid_device_name(&args.device_name)?,
+                },
+                idle_timeout: Duration::from_secs(args.idle_timeout),
+            })
+            .await?;
+            Ok(0)
+        }
+        #[cfg(target_os = "linux")]
+        Some(Action::Mpris(args)) => {
+            let endpoint = match (args.ws_url, args.soloist_data_dir) {
+                (Some(url), _) => mpris::Endpoint::Fixed(mpris::parse_ws_url(&url)?),
+                (None, Some(dir)) => mpris::Endpoint::Discover(dir),
+                (None, None) => mpris::Endpoint::Discover(mpris::default_soloist_data_dir()?),
+            };
+            mpris::serve(endpoint, args.exit_with_host).await?;
+            Ok(0)
         }
     }
-
-    let _ = shutdown_tx.send(true);
-    runtime.shutdown();
-    state.update(|current| {
-        current.lifecycle = Lifecycle::Stopped;
-        current.playback = crate::protocol::PlaybackStatus::Stopped;
-        true
-    });
-    let _ = tokio::time::timeout(GOODBYE, runtime.wait_done()).await;
-    #[cfg(not(target_os = "linux"))]
-    mpris_task.abort();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), mpris_task).await;
-    Ok(())
 }
 
-/// A plain thread: a Tokio stdin read would hold the runtime open at shutdown.
-fn watch_host(shutdown: watch::Sender<bool>) {
-    std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-        let _ = shutdown.send(true);
-    });
+async fn soloist_action(action: SoloistAction) -> Result<i32> {
+    let store = |data_dir: Option<PathBuf>| -> Result<soloist::Store> {
+        Ok(soloist::Store::at(match data_dir {
+            Some(dir) => dir,
+            None => soloist::default_data_dir()?,
+        }))
+    };
+    let artifact = soloist::artifact(std::env::consts::OS, std::env::consts::ARCH)
+        .context("Spotify publishes no Soloist build for this system")?;
+    match action {
+        SoloistAction::Ensure {
+            data_dir,
+            check_only,
+            launch,
+            json,
+        } => {
+            let store = store(data_dir)?;
+            let report = installer(&store, artifact)
+                .ensure(check_only, launch)
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("{}", report.summary());
+            }
+            Ok(if report.usable { 0 } else { 1 })
+        }
+        SoloistAction::SetupKey {
+            data_dir,
+            soloist_data_dir,
+        } => {
+            let status = soloist::setup_key(
+                &store(data_dir)?,
+                soloist::platform_verify(),
+                soloist_data_dir.as_deref(),
+                std::process::Stdio::inherit(),
+                now(),
+            )?;
+            Ok(status.code().unwrap_or(1))
+        }
+        SoloistAction::Exited {
+            data_dir,
+            code,
+            json,
+        } => {
+            let store = store(data_dir)?;
+            let report = installer(&store, artifact).exited(&code)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else if report.rolled_back {
+                println!("Soloist build marked bad; rolled back to the previous build");
+            } else {
+                println!("Soloist exit recorded: {}", report.verdict);
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn installer<'a>(store: &'a soloist::Store, artifact: &'a str) -> soloist::Installer<'a> {
+    soloist::Installer {
+        store,
+        base_url: soloist::BASE_URL,
+        artifact,
+        verify: soloist::platform_verify(),
+        now: now(),
+    }
 }

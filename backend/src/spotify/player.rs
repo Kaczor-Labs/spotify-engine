@@ -122,7 +122,7 @@ async fn register(session: &Session) -> anyhow::Result<Cluster> {
         device: MessageField::some(Device {
             device_info: MessageField::some(DeviceInfo {
                 device_id: session.device_id().to_string(),
-                name: "Omarchy Spotify".into(),
+                name: super::session::device_name().into(),
                 client_id: session.client_id(),
                 device_type: EnumOrUnknown::new(DeviceType::OBSERVER),
                 capabilities: MessageField::some(Capabilities {
@@ -374,19 +374,30 @@ fn target(cluster: &Cluster, query: &[(&str, String)]) -> anyhow::Result<String>
     }
 }
 
+/// The device the caller named. A command to it needs no cluster, so the
+/// dealer observer is not started for it.
+fn explicit_device<'a>(query: &'a [(&str, String)]) -> Option<&'a str> {
+    query_value(query, "device_id").filter(|id| !id.is_empty())
+}
+
 async fn command(
     session: &SpotifySession,
     query: &[(&str, String)],
     command: Value,
 ) -> anyhow::Result<Value> {
-    let observer = observer(session).await?;
-    let to = target(&observer.cluster(), query)?;
+    let (to, observer) = match explicit_device(query) {
+        Some(id) => (id.to_string(), session.started_observer()),
+        None => {
+            let observer = observer(session).await?;
+            (target(&observer.cluster(), query)?, Some(observer))
+        }
+    };
     session
         .api()
         .send_player_command(&to, command)
         .await
         .map_err(command_error)?;
-    if query_value(query, "device_id").is_some() {
+    if let (Some(_), Some(observer)) = (explicit_device(query), observer) {
         observer.assume_active(&to, None);
     }
     Ok(Value::Null)
@@ -401,11 +412,15 @@ fn is_playing_on(cluster: &Cluster, device_id: &str) -> bool {
 fn play_command(body: Option<&Value>) -> Option<Value> {
     let body = body.filter(|body| body.is_object())?;
     let offset = &body["offset"];
-    let skip_to = match (offset["uri"].as_str(), offset["position"].as_u64()) {
-        (Some(uri), _) => json!({ "track_uri": uri }),
-        (None, Some(position)) => json!({ "track_index": position }),
-        (None, None) => json!({}),
-    };
+    // The index always goes along: a relinked track has another URI in the
+    // context, and the URI alone would then start at the wrong place.
+    let mut skip_to = serde_json::Map::new();
+    if let Some(uri) = offset["uri"].as_str() {
+        skip_to.insert("track_uri".into(), uri.into());
+    }
+    if let Some(position) = offset["position"].as_u64() {
+        skip_to.insert("track_index".into(), position.into());
+    }
     let context = if let Some(uri) = body["context_uri"].as_str() {
         json!({ "uri": uri, "url": format!("context://{uri}"), "metadata": {} })
     } else {
@@ -420,7 +435,7 @@ fn play_command(body: Option<&Value>) -> Option<Value> {
     Some(json!({
       "endpoint": "play",
       "context": context,
-      "play_origin": { "feature_identifier": "Omarchy Spotify", "feature_version": env!("CARGO_PKG_VERSION") },
+      "play_origin": { "feature_identifier": "spotify-engine", "feature_version": env!("CARGO_PKG_VERSION") },
       "options": {
         "license": "premium",
         "skip_to": skip_to,
@@ -437,9 +452,15 @@ pub async fn play(
     match play_command(body) {
         Some(play) => command(session, query, play).await,
         None => {
-            let cluster = observer(session).await?.cluster();
-            if is_playing_on(&cluster, &target(&cluster, query)?) {
-                return Ok(Value::Null);
+            let known = match explicit_device(query) {
+                Some(_) => session.started_observer(),
+                None => Some(observer(session).await?),
+            };
+            if let Some(observer) = known {
+                let cluster = observer.cluster();
+                if is_playing_on(&cluster, &target(&cluster, query)?) {
+                    return Ok(Value::Null);
+                }
             }
             command(session, query, json!({ "endpoint": "resume" })).await
         }
@@ -505,8 +526,10 @@ pub async fn volume(session: &SpotifySession, query: &[(&str, String)]) -> anyho
     let percent: u32 = query_value(query, "volume_percent")
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing volume_percent"))?;
-    let cluster = observer(session).await?.cluster();
-    let to = target(&cluster, query)?;
+    let to = match explicit_device(query) {
+        Some(id) => id.to_string(),
+        None => target(&observer(session).await?.cluster(), query)?,
+    };
     let volume = remote_volume(percent);
     session
         .api()
@@ -614,6 +637,39 @@ mod tests {
     }
 
     #[test]
+    fn an_offset_position_is_always_sent_as_the_track_index() {
+        let both = play_command(Some(&json!({
+          "context_uri": "spotify:playlist:x",
+          "offset": { "uri": "spotify:track:y", "position": 7 },
+        })))
+        .unwrap();
+        let skip_to = &both["options"]["skip_to"];
+        assert_eq!(skip_to["track_index"], 7, "the uri must not drop the index");
+        assert_eq!(skip_to["track_uri"], "spotify:track:y");
+
+        let index_only = play_command(Some(&json!({
+          "context_uri": "spotify:playlist:x",
+          "offset": { "position": 0 },
+        })))
+        .unwrap();
+        assert_eq!(
+            index_only["options"]["skip_to"],
+            json!({ "track_index": 0 })
+        );
+
+        let none = play_command(Some(&json!({ "context_uri": "spotify:playlist:x" }))).unwrap();
+        assert_eq!(none["options"]["skip_to"], json!({}));
+    }
+
+    #[test]
+    fn only_a_named_device_skips_the_observer() {
+        let named = [("device_id", "soloist".to_string())];
+        assert_eq!(explicit_device(&named), Some("soloist"));
+        assert_eq!(explicit_device(&[("device_id", String::new())]), None);
+        assert_eq!(explicit_device(&[]), None);
+    }
+
+    #[test]
     fn a_paused_player_does_not_advance() {
         let mut cluster = Cluster::new();
         cluster
@@ -682,7 +738,7 @@ mod tests {
             .insert("ghost".into(), device("Ghost", DeviceType::SPEAKER, true));
         cluster.device.insert(
             "me".into(),
-            device("Omarchy Spotify", DeviceType::OBSERVER, false),
+            device("Spotify Engine", DeviceType::OBSERVER, false),
         );
         let listed: Vec<&String> = visible_devices(&cluster, "me").map(|(id, _)| id).collect();
         assert_eq!(listed, vec!["phone"]);
