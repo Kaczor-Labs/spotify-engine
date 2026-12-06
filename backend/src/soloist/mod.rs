@@ -289,6 +289,7 @@ impl Installer<'_> {
         }
         self.store.prepare()?;
         let _lock = self.store.lock()?;
+        self.store.clear_staging()?;
         let mut trial = self.store.trial();
         let mut action = "none";
         let mut detail = None;

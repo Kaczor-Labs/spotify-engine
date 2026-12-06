@@ -68,10 +68,15 @@ impl Store {
         &self.root
     }
 
-    /// Creates the private layout and empties the staging directory.
+    /// Creates the private layout. Staging is left alone: another caller may
+    /// hold the lock and be downloading into it.
     pub fn prepare(&self) -> Result<()> {
         private_dir(&self.root)?;
-        private_dir(&self.root.join("builds"))?;
+        private_dir(&self.root.join("builds"))
+    }
+
+    /// Empties the staging directory. Call only while holding [`Store::lock`].
+    pub fn clear_staging(&self) -> Result<()> {
         let staging = self.staging();
         match fs::remove_dir_all(&staging) {
             Ok(()) => {}
@@ -191,6 +196,18 @@ mod tests {
 
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn preparing_never_clears_staging_that_a_lock_holder_uses() {
+        let store = Store::at(test_dir("store-race"));
+        store.prepare().unwrap();
+        let _held = store.lock().unwrap();
+        private_dir(&store.staging()).unwrap();
+        let download = store.staging().join("download");
+        fs::write(&download, b"partial").unwrap();
+        store.prepare().unwrap();
+        assert!(download.exists(), "another caller's prepare wiped staging");
+    }
 
     #[test]
     fn a_pointer_moves_atomically_and_only_names_builds() {

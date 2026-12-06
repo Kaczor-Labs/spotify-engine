@@ -134,8 +134,13 @@ fn volume(value: &Value) -> Option<u8> {
 }
 
 impl Player {
-    /// Applies one Soloist event. Unknown events change nothing.
+    /// Applies one Soloist event now. Unknown events change nothing.
     pub fn apply(&mut self, event: &Value) -> Update {
+        self.apply_at(event, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Applies one Soloist event that arrived at `now_ms`.
+    pub fn apply_at(&mut self, event: &Value, now_ms: i64) -> Update {
         let before = self.clone();
         let mut update = Update::default();
         match event["type"].as_str().unwrap_or_default() {
@@ -156,7 +161,23 @@ impl Player {
                 update.seeked = self.move_to(anchor(&event["position"]));
             }
             "track_changed" => self.item = item(&event["item"]),
-            "playback_changed" => self.status = status(&event["status"]),
+            "playback_changed" => {
+                self.status = status(&event["status"]);
+                // Soloist may sync the position later; until then it must not run on
+                // while paused, nor stand still once playing again.
+                let speed = match self.status {
+                    Status::Playing if self.anchor.speed == 0.0 => Some(1.0),
+                    Status::Playing => None,
+                    _ => Some(0.0),
+                };
+                if let Some(speed) = speed {
+                    self.anchor = Anchor {
+                        position_ms: self.position_ms(now_ms),
+                        timestamp_ms: now_ms,
+                        speed,
+                    };
+                }
+            }
             "volume_changed" => self.volume = volume(&event["volume"]).unwrap_or(self.volume),
             "options_changed" => self.options(&event["options"]),
             "position_sync" => update.seeked = self.move_to(anchor(&event["position"])),
@@ -488,6 +509,30 @@ mod tests {
         ] {
             assert!(player.apply(&ignored).properties.is_empty(), "{ignored}");
         }
+    }
+
+    #[test]
+    fn a_pause_freezes_the_position_at_once() {
+        let mut player = playing();
+        player.apply_at(
+            &json!({ "type": "playback_changed", "status": "paused" }),
+            1_010_000,
+        );
+        assert_eq!(player.position_ms(1_010_000), 55_000);
+        assert_eq!(
+            player.position_ms(1_900_000),
+            55_000,
+            "paused, so it stands still"
+        );
+        player.apply_at(
+            &json!({ "type": "playback_changed", "status": "playing" }),
+            2_000_000,
+        );
+        assert_eq!(
+            player.position_ms(2_005_000),
+            60_000,
+            "it runs again from where it stopped"
+        );
     }
 
     #[test]

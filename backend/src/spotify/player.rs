@@ -367,8 +367,8 @@ fn no_active_device() -> anyhow::Error {
 
 /// The device a command goes to: `device_id` from the query, else the active one.
 fn target(cluster: &Cluster, query: &[(&str, String)]) -> anyhow::Result<String> {
-    match query_value(query, "device_id") {
-        Some(id) if !id.is_empty() => Ok(id.to_string()),
+    match explicit_device(query)? {
+        Some(id) => Ok(id.to_string()),
         _ if !cluster.active_device_id.is_empty() => Ok(cluster.active_device_id.clone()),
         _ => Err(no_active_device()),
     }
@@ -376,8 +376,22 @@ fn target(cluster: &Cluster, query: &[(&str, String)]) -> anyhow::Result<String>
 
 /// The device the caller named. A command to it needs no cluster, so the
 /// dealer observer is not started for it.
-fn explicit_device<'a>(query: &'a [(&str, String)]) -> Option<&'a str> {
-    query_value(query, "device_id").filter(|id| !id.is_empty())
+fn explicit_device<'a>(query: &'a [(&str, String)]) -> anyhow::Result<Option<&'a str>> {
+    query_value(query, "device_id")
+        .filter(|id| !id.is_empty())
+        .map(valid_device_id)
+        .transpose()
+}
+
+/// A device id goes into an spclient URL path, so only plain ids pass.
+fn valid_device_id(id: &str) -> anyhow::Result<&str> {
+    let plain = id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    if id.is_empty() || id.len() > 128 || !plain {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid device_id"));
+    }
+    Ok(id)
 }
 
 async fn command(
@@ -385,7 +399,8 @@ async fn command(
     query: &[(&str, String)],
     command: Value,
 ) -> anyhow::Result<Value> {
-    let (to, observer) = match explicit_device(query) {
+    let explicit = explicit_device(query)?;
+    let (to, observer) = match explicit {
         Some(id) => (id.to_string(), session.started_observer()),
         None => {
             let observer = observer(session).await?;
@@ -397,7 +412,7 @@ async fn command(
         .send_player_command(&to, command)
         .await
         .map_err(command_error)?;
-    if let (Some(_), Some(observer)) = (explicit_device(query), observer) {
+    if let (Some(_), Some(observer)) = (explicit, observer) {
         observer.assume_active(&to, None);
     }
     Ok(Value::Null)
@@ -452,7 +467,7 @@ pub async fn play(
     match play_command(body) {
         Some(play) => command(session, query, play).await,
         None => {
-            let known = match explicit_device(query) {
+            let known = match explicit_device(query)? {
                 Some(_) => session.started_observer(),
                 None => Some(observer(session).await?),
             };
@@ -526,7 +541,7 @@ pub async fn volume(session: &SpotifySession, query: &[(&str, String)]) -> anyho
     let percent: u32 = query_value(query, "volume_percent")
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing volume_percent"))?;
-    let to = match explicit_device(query) {
+    let to = match explicit_device(query)? {
         Some(id) => id.to_string(),
         None => target(&observer(session).await?.cluster(), query)?,
     };
@@ -562,6 +577,7 @@ fn transfer_target(body: Option<&Value>) -> anyhow::Result<(&str, bool)> {
         .and_then(|body| body["device_ids"].get(0))
         .and_then(Value::as_str)
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing device_ids"))?;
+    let to = valid_device_id(to)?;
     let play = body
         .and_then(|body| body["play"].as_bool())
         .unwrap_or(false);
@@ -601,6 +617,35 @@ pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plain_device_ids_reach_a_url() {
+        for good in ["abc", "0123456789abcdef0123456789abcdef01234567", "a-b_C"] {
+            assert_eq!(valid_device_id(good).unwrap(), good);
+        }
+        let long = "a".repeat(129);
+        for bad in [
+            "",
+            "../foo",
+            "id?x=1",
+            "a/b",
+            "a#b",
+            "a%2F",
+            "a b",
+            "a\n",
+            "..",
+            long.as_str(),
+        ] {
+            assert!(valid_device_id(bad).is_err(), "{bad:?}");
+        }
+        let query = [("device_id", "../foo".to_string())];
+        assert!(explicit_device(&query).is_err());
+        assert_eq!(
+            explicit_device(&[("device_id", String::new())]).unwrap(),
+            None
+        );
+        assert!(transfer_target(Some(&json!({"device_ids": ["id?x=1"]}))).is_err());
+    }
 
     #[test]
     fn volume_maps_the_full_range_to_percent() {
@@ -664,9 +709,12 @@ mod tests {
     #[test]
     fn only_a_named_device_skips_the_observer() {
         let named = [("device_id", "soloist".to_string())];
-        assert_eq!(explicit_device(&named), Some("soloist"));
-        assert_eq!(explicit_device(&[("device_id", String::new())]), None);
-        assert_eq!(explicit_device(&[]), None);
+        assert_eq!(explicit_device(&named).unwrap(), Some("soloist"));
+        assert_eq!(
+            explicit_device(&[("device_id", String::new())]).unwrap(),
+            None
+        );
+        assert_eq!(explicit_device(&[]).unwrap(), None);
     }
 
     #[test]
