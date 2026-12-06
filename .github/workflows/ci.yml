@@ -20,7 +20,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libpulse-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
       - run: cargo fmt --all -- --check

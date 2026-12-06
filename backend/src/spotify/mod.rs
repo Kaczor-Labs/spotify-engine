@@ -13,30 +13,9 @@ mod search;
 mod session;
 mod transport;
 
-pub use bridge::serve;
-
-pub async fn authenticate(config: crate::config::BackendConfig) -> anyhow::Result<()> {
-    session::configure(config);
-    let pending = device_login::PendingLogin::start().await?;
-    println!(
-        "Log in at {} (pairing code {}).",
-        pending.url(),
-        pending.code()
-    );
-    let _ = std::process::Command::new(if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    })
-    .arg(pending.url())
-    .spawn();
-    let credentials = pending.finish().await?;
-    session::log_in(credentials)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.message()))?;
-    println!("Spotify sign-in succeeded. Library and playback are connected.");
-    Ok(())
-}
+pub use bridge::{Options, serve};
+pub use search::read_hashes_file;
+pub use session::{DEFAULT_DEVICE_NAME, SessionConfig, valid_device_name};
 
 #[derive(Debug)]
 pub struct SpotifyApiError {

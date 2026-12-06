@@ -1,0 +1,668 @@
+//! Soloist WebSocket events as MPRIS2 state, and MPRIS2 calls as Soloist
+//! commands. No I/O happens here.
+use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Property, Time, TrackId};
+use serde_json::{Value, json};
+
+/// A position jump larger than this is a seek, not clock drift.
+const SEEK_TOLERANCE_MS: i64 = 1_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Status {
+    #[default]
+    Idle,
+    Playing,
+    Paused,
+    Buffering,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Repeat {
+    #[default]
+    Off,
+    Context,
+    Track,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Item {
+    pub uri: String,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    pub art_url: String,
+    pub duration_ms: i64,
+}
+
+/// A position that was true at `timestamp_ms` and advances with `speed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Anchor {
+    pub position_ms: i64,
+    pub timestamp_ms: i64,
+    pub speed: f64,
+}
+
+impl Anchor {
+    fn at(&self, now_ms: i64) -> i64 {
+        self.position_ms + ((now_ms - self.timestamp_ms).max(0) as f64 * self.speed) as i64
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Player {
+    pub logged_in: bool,
+    pub status: Status,
+    pub item: Option<Item>,
+    pub anchor: Anchor,
+    /// 0 to 100.
+    pub volume: u8,
+    pub shuffle: bool,
+    pub repeat: Repeat,
+}
+
+/// What MPRIS clients must hear after one event.
+#[derive(Default)]
+pub struct Update {
+    pub properties: Vec<Property>,
+    pub seeked: Option<Time>,
+    /// Soloist just logged in; ask it for the full playback state.
+    pub refresh: bool,
+}
+
+fn name(entity: &Value) -> &str {
+    entity["decorations"]["identity"]["name"]
+        .as_str()
+        .unwrap_or_default()
+}
+
+/// The largest cover Soloist lists.
+fn cover(entity: &Value) -> String {
+    let covers = entity["decorations"]["visual_identity"]["cover"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    ["xlarge", "large", "default", "small"]
+        .iter()
+        .find_map(|size| covers.iter().find(|cover| cover["size"] == *size))
+        .or(covers.first())
+        .and_then(|cover| cover["url"].as_str())
+        .filter(|url| url.starts_with("https://"))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn item(entity: &Value) -> Option<Item> {
+    let uri = entity["uri"].as_str().filter(|uri| !uri.is_empty())?;
+    let decorations = &entity["decorations"];
+    Some(Item {
+        uri: uri.to_string(),
+        title: name(entity).to_string(),
+        artists: decorations["creators"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|creator| name(&creator["entity"]).to_string())
+            .filter(|artist| !artist.is_empty())
+            .collect(),
+        album: name(&decorations["parent"]["entity"]).to_string(),
+        art_url: cover(entity),
+        duration_ms: decorations["playback"]["duration_ms"]
+            .as_i64()
+            .unwrap_or(0)
+            .max(0),
+    })
+}
+
+fn status(value: &Value) -> Status {
+    match value.as_str() {
+        Some("playing") => Status::Playing,
+        Some("paused") => Status::Paused,
+        Some("buffering") => Status::Buffering,
+        _ => Status::Idle,
+    }
+}
+
+fn anchor(value: &Value) -> Option<Anchor> {
+    Some(Anchor {
+        position_ms: value["position_ms"].as_f64()? as i64,
+        timestamp_ms: value["timestamp_ms"].as_f64()? as i64,
+        speed: value["speed"].as_f64().unwrap_or(0.0).clamp(0.0, 8.0),
+    })
+}
+
+fn volume(value: &Value) -> Option<u8> {
+    Some(value.as_f64()?.clamp(0.0, 100.0).round() as u8)
+}
+
+impl Player {
+    /// Applies one Soloist event now. Unknown events change nothing.
+    pub fn apply(&mut self, event: &Value) -> Update {
+        self.apply_at(event, chrono::Utc::now().timestamp_millis())
+    }
+
+    /// Applies one Soloist event that arrived at `now_ms`.
+    pub fn apply_at(&mut self, event: &Value, now_ms: i64) -> Update {
+        let before = self.clone();
+        let mut update = Update::default();
+        match event["type"].as_str().unwrap_or_default() {
+            "auth_state" => {
+                if event["logged_in"] == true {
+                    update.refresh = !self.logged_in;
+                    self.logged_in = true;
+                } else {
+                    *self = Self::default();
+                }
+            }
+            "playback_state" => {
+                self.logged_in = true;
+                self.status = status(&event["status"]);
+                self.item = item(&event["item"]);
+                self.volume = volume(&event["volume"]).unwrap_or(self.volume);
+                self.options(&event["options"]);
+                update.seeked = self.move_to(anchor(&event["position"]));
+            }
+            "track_changed" => self.item = item(&event["item"]),
+            "playback_changed" => {
+                self.status = status(&event["status"]);
+                // Soloist may sync the position later; until then it must not run on
+                // while paused, nor stand still once playing again.
+                let speed = match self.status {
+                    Status::Playing if self.anchor.speed == 0.0 => Some(1.0),
+                    Status::Playing => None,
+                    _ => Some(0.0),
+                };
+                if let Some(speed) = speed {
+                    self.anchor = Anchor {
+                        position_ms: self.position_ms(now_ms),
+                        timestamp_ms: now_ms,
+                        speed,
+                    };
+                }
+            }
+            "volume_changed" => self.volume = volume(&event["volume"]).unwrap_or(self.volume),
+            "options_changed" => self.options(&event["options"]),
+            "position_sync" => update.seeked = self.move_to(anchor(&event["position"])),
+            _ => {}
+        }
+        update.properties = self.changes(&before);
+        update
+    }
+
+    /// The state with no Soloist behind it.
+    pub fn reset(&mut self) -> Update {
+        let before = std::mem::take(self);
+        Update {
+            properties: self.changes(&before),
+            ..Update::default()
+        }
+    }
+
+    fn options(&mut self, options: &Value) {
+        if let Some(shuffle) = options["shuffle"].as_bool() {
+            self.shuffle = shuffle;
+        }
+        self.repeat = match options["repeat"].as_str() {
+            Some("off") => Repeat::Off,
+            Some("context") => Repeat::Context,
+            Some("track") => Repeat::Track,
+            _ => self.repeat,
+        };
+    }
+
+    /// Takes a new position anchor; a jump away from where the old one would
+    /// be by now is reported as `Seeked`.
+    fn move_to(&mut self, new: Option<Anchor>) -> Option<Time> {
+        let new = new?;
+        let jumped = (new.position_ms - self.anchor.at(new.timestamp_ms)).abs() > SEEK_TOLERANCE_MS;
+        self.anchor = new;
+        jumped.then(|| Time::from_millis(new.position_ms))
+    }
+
+    fn changes(&self, before: &Self) -> Vec<Property> {
+        let mut changed = Vec::new();
+        if self.playback_status() != before.playback_status() {
+            changed.push(Property::PlaybackStatus(self.playback_status()));
+        }
+        if self.item != before.item {
+            changed.push(Property::Metadata(self.metadata()));
+            changed.push(Property::CanSeek(self.item.is_some()));
+        }
+        if self.volume != before.volume {
+            changed.push(Property::Volume(self.mpris_volume()));
+        }
+        if self.shuffle != before.shuffle {
+            changed.push(Property::Shuffle(self.shuffle));
+        }
+        if self.repeat != before.repeat {
+            changed.push(Property::LoopStatus(self.loop_status()));
+        }
+        changed
+    }
+
+    pub fn playback_status(&self) -> PlaybackStatus {
+        match self.status {
+            Status::Playing | Status::Buffering => PlaybackStatus::Playing,
+            Status::Paused => PlaybackStatus::Paused,
+            Status::Idle => PlaybackStatus::Stopped,
+        }
+    }
+
+    pub fn loop_status(&self) -> LoopStatus {
+        match self.repeat {
+            Repeat::Off => LoopStatus::None,
+            Repeat::Context => LoopStatus::Playlist,
+            Repeat::Track => LoopStatus::Track,
+        }
+    }
+
+    pub fn mpris_volume(&self) -> f64 {
+        f64::from(self.volume) / 100.0
+    }
+
+    pub fn metadata(&self) -> Metadata {
+        let mut metadata = Metadata::new();
+        let Some(item) = &self.item else {
+            return metadata;
+        };
+        metadata.set_trackid(Some(track_id(&item.uri)));
+        metadata.set_url(Some(item.uri.clone()));
+        metadata.set_title(Some(item.title.clone()));
+        if item.duration_ms > 0 {
+            metadata.set_length(Some(Time::from_millis(item.duration_ms)));
+        }
+        if !item.artists.is_empty() {
+            metadata.set_artist(Some(item.artists.clone()));
+        }
+        if !item.album.is_empty() {
+            metadata.set_album(Some(item.album.clone()));
+        }
+        if !item.art_url.is_empty() {
+            metadata.set_art_url(Some(item.art_url.clone()));
+        }
+        metadata
+    }
+
+    /// The position now, inside the track.
+    pub fn position_ms(&self, now_ms: i64) -> i64 {
+        let end = self
+            .item
+            .as_ref()
+            .map_or(i64::MAX, |item| item.duration_ms)
+            .max(0);
+        let end = if end == 0 { i64::MAX } else { end };
+        self.anchor.at(now_ms).clamp(0, end)
+    }
+
+    /// The `seek` command for an MPRIS position, or `None` when the position
+    /// is not inside the track `track` names.
+    pub fn seek_to(&self, track: Option<&TrackId>, position_ms: i64) -> Option<Value> {
+        let item = self.item.as_ref()?;
+        if track.is_some_and(|track| *track != track_id(&item.uri)) {
+            return None;
+        }
+        let inside = position_ms >= 0 && (item.duration_ms == 0 || position_ms <= item.duration_ms);
+        inside.then(|| command("seek", json!({ "position_ms": position_ms })))
+    }
+}
+
+/// A Soloist command frame.
+pub fn command(name: &str, fields: Value) -> Value {
+    let mut frame = json!({ "type": "command", "command": name });
+    if let (Some(frame), Some(fields)) = (frame.as_object_mut(), fields.as_object()) {
+        frame.extend(fields.clone());
+    }
+    frame
+}
+
+pub fn volume_command(volume: f64) -> Value {
+    let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+    command("set_volume", json!({ "volume": percent }))
+}
+
+/// Soloist sets repeat with two switches; the one that turns off goes first.
+pub fn repeat_commands(status: LoopStatus) -> [Value; 2] {
+    let switch = |name, enabled: bool| command(name, json!({ "enabled": enabled }));
+    match status {
+        LoopStatus::None => [
+            switch("set_repeat_track", false),
+            switch("set_repeat_context", false),
+        ],
+        LoopStatus::Playlist => [
+            switch("set_repeat_track", false),
+            switch("set_repeat_context", true),
+        ],
+        LoopStatus::Track => [
+            switch("set_repeat_context", false),
+            switch("set_repeat_track", true),
+        ],
+    }
+}
+
+/// The `play` command for an MPRIS `OpenUri`; only playable Spotify URIs pass.
+pub fn open_command(uri: &str) -> Option<Value> {
+    let mut parts = uri.split(':');
+    let playable = parts.next() == Some("spotify")
+        && matches!(
+            parts.next(),
+            Some("track" | "album" | "playlist" | "episode" | "show" | "artist")
+        )
+        && parts.next().is_some_and(|id| {
+            (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        && parts.next().is_none();
+    playable.then(|| command("play", json!({ "uri": uri })))
+}
+
+pub fn track_id(uri: &str) -> TrackId {
+    let id: String = uri
+        .rsplit(':')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    if id.is_empty() {
+        return TrackId::NO_TRACK;
+    }
+    TrackId::try_from(format!("/com/spotify/soloist/track/{id}")).unwrap_or(TrackId::NO_TRACK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> Value {
+        json!({
+          "type": "playback_state",
+          "status": "playing",
+          "item": {
+            "uri": "spotify:track:2JRo0gjbX4GrCqBYdRohoo",
+            "entity_type": "track",
+            "decorations": {
+              "identity": { "name": "My Song" },
+              "visual_identity": { "cover": [
+                { "url": "https://i.scdn.co/image/small", "size": "small" },
+                { "url": "https://i.scdn.co/image/large", "size": "large" },
+              ] },
+              "parent": { "entity": { "decorations": { "identity": { "name": "Album Name" } } } },
+              "creators": [
+                { "entity": { "decorations": { "identity": { "name": "Artist One" } } } },
+                { "entity": { "decorations": { "identity": { "name": "Artist Two" } } } },
+              ],
+              "playback": { "duration_ms": 210000, "content_ratings": [] },
+            },
+          },
+          "position": { "position_ms": 45000, "timestamp_ms": 1_000_000, "speed": 1.0 },
+          "volume": 65,
+          "is_active": true,
+          "options": { "shuffle": true, "repeat": "context", "playback_speed": 1.0, "modes": {} },
+        })
+    }
+
+    fn playing() -> Player {
+        let mut player = Player::default();
+        player.apply(&json!({ "type": "auth_state", "logged_in": true }));
+        player.apply(&snapshot());
+        player
+    }
+
+    #[test]
+    fn a_playback_snapshot_becomes_mpris_state() {
+        let mut player = Player::default();
+        let login = player.apply(&json!({ "type": "auth_state", "logged_in": true }));
+        assert!(login.refresh, "a login asks Soloist for its state");
+        assert!(login.properties.is_empty());
+
+        let update = player.apply(&snapshot());
+        assert_eq!(update.properties.len(), 6);
+        assert!(matches!(
+            update.properties[0],
+            Property::PlaybackStatus(PlaybackStatus::Playing)
+        ));
+        assert!(
+            update
+                .properties
+                .iter()
+                .any(|p| matches!(p, Property::CanSeek(true)))
+        );
+        assert!(
+            update
+                .properties
+                .iter()
+                .any(|p| matches!(p, Property::Shuffle(true)))
+        );
+        assert!(
+            update
+                .properties
+                .iter()
+                .any(|p| matches!(p, Property::LoopStatus(LoopStatus::Playlist)))
+        );
+
+        let metadata = player.metadata();
+        assert_eq!(metadata.title(), Some("My Song"));
+        assert_eq!(
+            metadata.artist(),
+            Some(vec!["Artist One".to_string(), "Artist Two".to_string()])
+        );
+        assert_eq!(metadata.album(), Some("Album Name"));
+        assert_eq!(metadata.length(), Some(Time::from_millis(210_000)));
+        assert_eq!(
+            metadata.art_url().as_deref(),
+            Some("https://i.scdn.co/image/large")
+        );
+        assert_eq!(
+            metadata.url().as_deref(),
+            Some("spotify:track:2JRo0gjbX4GrCqBYdRohoo")
+        );
+        assert_eq!(
+            metadata.trackid(),
+            Some(TrackId::try_from("/com/spotify/soloist/track/2JRo0gjbX4GrCqBYdRohoo").unwrap())
+        );
+        assert_eq!(player.mpris_volume(), 0.65);
+        assert_eq!(player.loop_status(), LoopStatus::Playlist);
+    }
+
+    #[test]
+    fn granular_events_change_one_property_each() {
+        let mut player = playing();
+        let paused = player.apply(&json!({ "type": "playback_changed", "status": "paused" }));
+        assert_eq!(paused.properties.len(), 1);
+        assert!(matches!(
+            paused.properties[0],
+            Property::PlaybackStatus(PlaybackStatus::Paused)
+        ));
+        let again = player.apply(&json!({ "type": "playback_changed", "status": "paused" }));
+        assert!(
+            again.properties.is_empty(),
+            "an unchanged state is not announced"
+        );
+
+        let buffering = player.apply(&json!({ "type": "playback_changed", "status": "buffering" }));
+        assert!(matches!(
+            buffering.properties[0],
+            Property::PlaybackStatus(PlaybackStatus::Playing)
+        ));
+
+        let volume = player.apply(&json!({ "type": "volume_changed", "volume": 42 }));
+        assert!(matches!(&volume.properties[..], [Property::Volume(v)] if *v == 0.42));
+
+        let options = player.apply(&json!({
+          "type": "options_changed",
+          "options": { "shuffle": false, "repeat": "track" },
+        }));
+        assert_eq!(options.properties.len(), 2);
+        assert_eq!(player.loop_status(), LoopStatus::Track);
+
+        let track = player.apply(&json!({
+          "type": "track_changed",
+          "item": { "uri": "spotify:episode:abc", "decorations": { "identity": { "name": "Talk" } } },
+        }));
+        assert_eq!(track.properties.len(), 2, "metadata and CanSeek");
+        assert_eq!(player.metadata().title(), Some("Talk"));
+        assert_eq!(player.metadata().length(), None);
+
+        for ignored in [
+            json!({ "type": "queue_changed", "upcoming": [] }),
+            json!({ "type": "command_result", "command": "pause" }),
+            json!({ "type": "error", "message": "x" }),
+            json!({ "type": "context_changed", "context": {} }),
+            json!("not an event"),
+        ] {
+            assert!(player.apply(&ignored).properties.is_empty(), "{ignored}");
+        }
+    }
+
+    #[test]
+    fn a_pause_freezes_the_position_at_once() {
+        let mut player = playing();
+        player.apply_at(
+            &json!({ "type": "playback_changed", "status": "paused" }),
+            1_010_000,
+        );
+        assert_eq!(player.position_ms(1_010_000), 55_000);
+        assert_eq!(
+            player.position_ms(1_900_000),
+            55_000,
+            "paused, so it stands still"
+        );
+        player.apply_at(
+            &json!({ "type": "playback_changed", "status": "playing" }),
+            2_000_000,
+        );
+        assert_eq!(
+            player.position_ms(2_005_000),
+            60_000,
+            "it runs again from where it stopped"
+        );
+    }
+
+    #[test]
+    fn the_position_runs_with_the_clock_and_a_jump_is_a_seek() {
+        let mut player = playing();
+        assert_eq!(player.position_ms(1_000_000), 45_000);
+        assert_eq!(player.position_ms(1_010_000), 55_000);
+        assert_eq!(player.position_ms(9_000_000), 210_000, "never past the end");
+
+        let drift = player.apply(&json!({
+          "type": "position_sync",
+          "position": { "position_ms": 50_200, "timestamp_ms": 1_005_000, "speed": 1.0 },
+        }));
+        assert_eq!(drift.seeked, None, "the clock explains this position");
+
+        let pause = player.apply(&json!({
+          "type": "position_sync",
+          "position": { "position_ms": 60_200, "timestamp_ms": 1_015_000, "speed": 0.0 },
+        }));
+        assert_eq!(pause.seeked, None);
+        assert_eq!(
+            player.position_ms(2_000_000),
+            60_200,
+            "a paused position stands still"
+        );
+
+        let seek = player.apply(&json!({
+          "type": "position_sync",
+          "position": { "position_ms": 120_000, "timestamp_ms": 2_000_000, "speed": 1.0 },
+        }));
+        assert_eq!(seek.seeked, Some(Time::from_millis(120_000)));
+    }
+
+    #[test]
+    fn a_logout_or_a_lost_connection_stops_the_player() {
+        let mut player = playing();
+        let update = player.apply(&json!({ "type": "auth_state", "logged_in": false }));
+        assert_eq!(player, Player::default());
+        assert!(matches!(
+            update.properties[0],
+            Property::PlaybackStatus(PlaybackStatus::Stopped)
+        ));
+        assert!(
+            update
+                .properties
+                .iter()
+                .any(|p| matches!(p, Property::CanSeek(false)))
+        );
+        assert_eq!(player.metadata().title(), None);
+
+        let mut player = playing();
+        assert_eq!(player.reset().properties.len(), 6);
+        assert!(player.reset().properties.is_empty());
+    }
+
+    #[test]
+    fn mpris_calls_become_soloist_commands() {
+        assert_eq!(
+            command("skip_next", Value::Null),
+            json!({ "type": "command", "command": "skip_next" })
+        );
+        assert_eq!(
+            volume_command(0.5),
+            json!({ "type": "command", "command": "set_volume", "volume": 50 })
+        );
+        assert_eq!(volume_command(7.0)["volume"], 100);
+        assert_eq!(volume_command(-1.0)["volume"], 0);
+
+        let [first, second] = repeat_commands(LoopStatus::Track);
+        assert_eq!(
+            first,
+            json!({ "type": "command", "command": "set_repeat_context", "enabled": false })
+        );
+        assert_eq!(
+            second,
+            json!({ "type": "command", "command": "set_repeat_track", "enabled": true })
+        );
+        let [first, second] = repeat_commands(LoopStatus::Playlist);
+        assert_eq!(
+            (first["command"].as_str(), first["enabled"].as_bool()),
+            (Some("set_repeat_track"), Some(false))
+        );
+        assert_eq!(
+            (second["command"].as_str(), second["enabled"].as_bool()),
+            (Some("set_repeat_context"), Some(true))
+        );
+        let [first, second] = repeat_commands(LoopStatus::None);
+        assert_eq!(first["enabled"], false);
+        assert_eq!(second["enabled"], false);
+    }
+
+    #[test]
+    fn a_seek_must_name_the_current_track_and_stay_inside_it() {
+        let player = playing();
+        let current = track_id("spotify:track:2JRo0gjbX4GrCqBYdRohoo");
+        assert_eq!(
+            player.seek_to(Some(&current), 30_000),
+            Some(json!({ "type": "command", "command": "seek", "position_ms": 30000 }))
+        );
+        assert_eq!(
+            player.seek_to(Some(&track_id("spotify:track:other")), 30_000),
+            None
+        );
+        assert_eq!(player.seek_to(Some(&current), 210_001), None);
+        assert_eq!(player.seek_to(None, -1), None);
+        assert_eq!(
+            Player::default().seek_to(None, 0),
+            None,
+            "nothing to seek in"
+        );
+    }
+
+    #[test]
+    fn only_playable_spotify_uris_are_opened() {
+        assert_eq!(
+            open_command("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"),
+            Some(json!({
+              "type": "command", "command": "play", "uri": "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
+            }))
+        );
+        for refused in [
+            "https://open.spotify.com/track/x",
+            "spotify:user:x",
+            "spotify:track:",
+            "spotify:track:a:b",
+            "spotify:track:a\"}",
+            "file:///etc/passwd",
+        ] {
+            assert_eq!(open_command(refused), None, "{refused}");
+        }
+        assert_eq!(track_id("spotify:track:"), TrackId::NO_TRACK);
+    }
+}

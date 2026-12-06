@@ -1,0 +1,240 @@
+//! Bounded download of one Soloist archive.
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Debug)]
+pub struct Fetched {
+    pub sha256: String,
+    pub etag: Option<String>,
+    /// The server's `Last-Modified` in Unix seconds.
+    pub last_modified: Option<u64>,
+}
+
+/// An ETag that is safe to store and to send back in `If-None-Match`.
+fn clean_etag(value: Option<&http::HeaderValue>) -> Option<String> {
+    let value = value?.to_str().ok()?;
+    (value.len() <= 256
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && byte != b','))
+    .then(|| value.to_string())
+}
+
+/// Downloads `url` into the new file `dest` and returns its SHA-256. `None`
+/// means the server still has one of `known_etags`. A body larger than
+/// `limit` is refused, announced or not.
+pub async fn download(
+    url: &str,
+    dest: &Path,
+    limit: u64,
+    known_etags: &[&str],
+) -> Result<Option<Fetched>> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(900))
+        .redirect(reqwest::redirect::Policy::none())
+        .https_only(url.starts_with("https://"))
+        .build()?;
+    let mut request = client.get(url);
+    if !known_etags.is_empty() {
+        request = request.header(http::header::IF_NONE_MATCH, known_etags.join(", "));
+    }
+    let mut response = request
+        .send()
+        .await
+        .context("could not reach the Soloist build server")?;
+    if response.status() == reqwest::StatusCode::NOT_MODIFIED {
+        return Ok(None);
+    }
+    if response.status() != reqwest::StatusCode::OK {
+        bail!(
+            "the Soloist build server answered HTTP {}",
+            response.status().as_u16()
+        );
+    }
+    let too_large = || anyhow::anyhow!("the Soloist archive is larger than {limit} bytes");
+    let announced = response.content_length();
+    if announced.is_some_and(|size| size > limit) {
+        return Err(too_large());
+    }
+    let etag = clean_etag(response.headers().get(http::header::ETAG));
+    let last_modified = response
+        .headers()
+        .get(http::header::LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| httpdate::parse_http_date(value).ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|age| age.as_secs());
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)
+        .with_context(|| format!("could not write {}", dest.display()))?;
+    let mut hasher = Sha256::new();
+    let mut size = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("the Soloist download was interrupted")?
+    {
+        size += chunk.len() as u64;
+        if size > limit {
+            return Err(too_large());
+        }
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+    }
+    if announced.is_some_and(|expected| expected != size) {
+        bail!("the Soloist download was cut short");
+    }
+    file.sync_all()?;
+    Ok(Some(Fetched {
+        sha256: hex::encode(hasher.finalize()),
+        etag,
+        last_modified,
+    }))
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::private::test_dir;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One canned file behind a loopback HTTP server.
+    #[derive(Clone)]
+    pub struct Published {
+        pub body: Vec<u8>,
+        pub etag: &'static str,
+        pub last_modified: &'static str,
+        /// Send the body without `Content-Length`.
+        pub unannounced: bool,
+    }
+
+    pub struct Server {
+        pub url: String,
+        pub published: Arc<Mutex<Published>>,
+        pub requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    pub async fn server(published: Published) -> Server {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let published = Arc::new(Mutex::new(published));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (shared, seen) = (published.clone(), requests.clone());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match socket.read(&mut buffer).await {
+                        Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).to_lowercase();
+                seen.lock().unwrap().push(request.clone());
+                let file = shared.lock().unwrap().clone();
+                let known = request
+                    .lines()
+                    .any(|line| line.starts_with("if-none-match:") && line.contains(file.etag));
+                let head = if known {
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let length = if file.unannounced {
+                        String::new()
+                    } else {
+                        format!("Content-Length: {}\r\n", file.body.len())
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nETag: {}\r\nLast-Modified: {}\r\n{length}Connection: close\r\n\r\n",
+                        file.etag, file.last_modified
+                    )
+                };
+                let _ = socket.write_all(head.as_bytes()).await;
+                if !known {
+                    let _ = socket.write_all(&file.body).await;
+                }
+                let _ = socket.shutdown().await;
+            }
+        });
+        Server {
+            url,
+            published,
+            requests,
+        }
+    }
+
+    fn published(body: Vec<u8>) -> Published {
+        Published {
+            body,
+            etag: "\"v1\"",
+            last_modified: "Fri, 04 Dec 2026 18:29:28 GMT",
+            unannounced: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_is_hashed_and_keeps_the_server_dates() {
+        let root = test_dir("fetch");
+        let server = server(published(b"abc".to_vec())).await;
+        let fetched = download(&server.url, &root.join("a"), 10, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fetched.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(fetched.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(fetched.last_modified, Some(1_796_408_968));
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"abc");
+
+        let unchanged = download(&server.url, &root.join("b"), 10, &["\"v0\"", "\"v1\""])
+            .await
+            .unwrap();
+        assert!(unchanged.is_none(), "a known ETag answers 304");
+        assert!(!root.join("b").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_archive_over_the_limit_is_refused_announced_or_not() {
+        let root = test_dir("fetch-limit");
+        let mut file = published(vec![7u8; 2000]);
+        let announced = server(file.clone()).await;
+        assert!(
+            download(&announced.url, &root.join("a"), 1000, &[])
+                .await
+                .is_err()
+        );
+        assert!(!root.join("a").exists(), "refused before a byte is written");
+
+        file.unannounced = true;
+        let unannounced = server(file).await;
+        let error = download(&unannounced.url, &root.join("b"), 1000, &[])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("larger than 1000"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_etag_that_could_break_a_header_is_dropped() {
+        let header = |value: &'static str| http::HeaderValue::from_static(value);
+        assert_eq!(
+            clean_etag(Some(&header("\"abc\""))).as_deref(),
+            Some("\"abc\"")
+        );
+        assert_eq!(clean_etag(Some(&header("\"a\", \"b\""))), None);
+        assert_eq!(clean_etag(None), None);
+    }
+}

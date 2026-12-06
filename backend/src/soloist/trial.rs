@@ -1,0 +1,215 @@
+//! `trial.json`: which build the host started, and how its runs ended. A build
+//! that keeps dying right after start is marked bad so `ensure` can fall back.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// A run shorter than this that ends in a failure is an early crash.
+pub const EARLY_EXIT_SECS: u64 = 60;
+/// Early crashes in a row that mark a build bad.
+const BAD_AFTER: u32 = 2;
+/// The same for a build that already ran past the early window once.
+const BAD_AFTER_PROVEN: u32 = 3;
+const MAX_BAD_RECORDS: usize = 8;
+/// Soloist's own exit code for an expired build; renewal handles that.
+const EXPIRED_EXIT_CODE: &str = "10";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct BuildRecord {
+    #[serde(default)]
+    pub early_crashes: u32,
+    #[serde(default)]
+    pub proven: bool,
+    /// When the build was marked bad, in Unix seconds.
+    #[serde(default)]
+    pub bad_at: Option<u64>,
+    /// The server's ETag of a bad build, so it is not downloaded again.
+    #[serde(default)]
+    pub etag: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Trial {
+    #[serde(default)]
+    pub launched_build: Option<String>,
+    #[serde(default)]
+    pub launched_at: Option<u64>,
+    #[serde(default)]
+    pub builds: BTreeMap<String, BuildRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// No launch was recorded, so the exit says nothing.
+    Ignored,
+    Clean,
+    /// The run outlived the early window.
+    Proven,
+    EarlyCrash,
+    /// The early crash that marked the build bad.
+    Bad,
+}
+
+impl Verdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ignored => "ignored",
+            Self::Clean => "clean",
+            Self::Proven => "proven",
+            Self::EarlyCrash => "early_crash",
+            Self::Bad => "bad",
+        }
+    }
+}
+
+/// Whether an exit status is a failure of the build. `status` is an exit code,
+/// or a signal name as systemd's `$EXIT_STATUS` gives it. A stop the host or
+/// the system asked for is not a crash, and neither is an expired build.
+pub fn is_crash(status: &str) -> bool {
+    !matches!(
+        status,
+        "0" | EXPIRED_EXIT_CODE | "129" | "130" | "137" | "143" | "HUP" | "INT" | "KILL" | "TERM"
+    )
+}
+
+impl Trial {
+    /// Records that the host starts `build` now.
+    pub fn launch(&mut self, build: &str, now: u64) {
+        self.launched_build = Some(build.to_string());
+        self.launched_at = Some(now);
+    }
+
+    /// Records how the launched build ended.
+    pub fn exited(&mut self, crashed: bool, now: u64) -> Verdict {
+        let (Some(build), Some(launched_at)) =
+            (self.launched_build.take(), self.launched_at.take())
+        else {
+            return Verdict::Ignored;
+        };
+        if now.saturating_sub(launched_at) >= EARLY_EXIT_SECS {
+            let record = self.builds.entry(build).or_default();
+            record.proven = true;
+            record.early_crashes = 0;
+            return Verdict::Proven;
+        }
+        if !crashed {
+            return Verdict::Clean;
+        }
+        let record = self.builds.entry(build).or_default();
+        record.early_crashes += 1;
+        let limit = if record.proven {
+            BAD_AFTER_PROVEN
+        } else {
+            BAD_AFTER
+        };
+        if record.early_crashes < limit {
+            return Verdict::EarlyCrash;
+        }
+        record.bad_at = Some(now);
+        Verdict::Bad
+    }
+
+    pub fn is_bad(&self, build: &str) -> bool {
+        self.builds
+            .get(build)
+            .is_some_and(|record| record.bad_at.is_some())
+    }
+
+    pub fn bad_etags(&self) -> Vec<&str> {
+        self.builds
+            .values()
+            .filter(|record| record.bad_at.is_some())
+            .filter_map(|record| record.etag.as_deref())
+            .collect()
+    }
+
+    /// Forgets builds that are gone, keeping the newest bad marks.
+    pub fn retain(&mut self, installed: &[String]) {
+        let mut bad: Vec<(u64, String)> = self
+            .builds
+            .iter()
+            .filter_map(|(id, record)| Some((record.bad_at?, id.clone())))
+            .collect();
+        bad.sort();
+        let dropped = bad.len().saturating_sub(MAX_BAD_RECORDS);
+        let forgotten: Vec<String> = bad.into_iter().take(dropped).map(|(_, id)| id).collect();
+        self.builds.retain(|id, record| {
+            (record.bad_at.is_some() && !forgotten.contains(id)) || installed.contains(id)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(trial: &mut Trial, build: &str, at: u64, seconds: u64, crashed: bool) -> Verdict {
+        trial.launch(build, at);
+        trial.exited(crashed, at + seconds)
+    }
+
+    #[test]
+    fn a_new_build_is_bad_after_two_early_crashes() {
+        let mut trial = Trial::default();
+        assert_eq!(run(&mut trial, "new", 100, 3, true), Verdict::EarlyCrash);
+        assert!(!trial.is_bad("new"));
+        assert_eq!(run(&mut trial, "new", 200, 59, true), Verdict::Bad);
+        assert!(trial.is_bad("new"));
+        assert_eq!(trial.builds["new"].bad_at, Some(259));
+    }
+
+    #[test]
+    fn a_proven_build_gets_a_third_chance() {
+        let mut trial = Trial::default();
+        assert_eq!(run(&mut trial, "old", 0, 60, true), Verdict::Proven);
+        assert_eq!(run(&mut trial, "old", 100, 1, true), Verdict::EarlyCrash);
+        assert_eq!(run(&mut trial, "old", 200, 1, true), Verdict::EarlyCrash);
+        assert!(!trial.is_bad("old"));
+        assert_eq!(run(&mut trial, "old", 300, 1, true), Verdict::Bad);
+    }
+
+    #[test]
+    fn a_long_run_clears_earlier_crashes() {
+        let mut trial = Trial::default();
+        assert_eq!(run(&mut trial, "new", 0, 5, true), Verdict::EarlyCrash);
+        assert_eq!(run(&mut trial, "new", 100, 3600, false), Verdict::Proven);
+        assert_eq!(trial.builds["new"].early_crashes, 0);
+        assert_eq!(run(&mut trial, "new", 5000, 5, true), Verdict::EarlyCrash);
+        assert!(!trial.is_bad("new"));
+    }
+
+    #[test]
+    fn a_clean_early_exit_or_an_unknown_run_counts_nothing() {
+        let mut trial = Trial::default();
+        assert_eq!(run(&mut trial, "new", 0, 5, false), Verdict::Clean);
+        assert_eq!(trial.builds.get("new").map_or(0, |r| r.early_crashes), 0);
+        assert_eq!(trial.exited(true, 50), Verdict::Ignored, "no launch");
+        assert_eq!(trial.launched_build, None);
+    }
+
+    #[test]
+    fn only_a_failure_of_the_build_is_a_crash() {
+        for status in ["1", "2", "134", "139", "SEGV", "ABRT", "BUS", "ILL", "junk"] {
+            assert!(is_crash(status), "{status}");
+        }
+        for status in [
+            "0", "10", "129", "130", "137", "143", "TERM", "INT", "HUP", "KILL",
+        ] {
+            assert!(!is_crash(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn bad_marks_survive_pruning_and_keep_their_etag() {
+        let mut trial = Trial::default();
+        run(&mut trial, "bad", 0, 1, true);
+        run(&mut trial, "bad", 10, 1, true);
+        trial.builds.get_mut("bad").unwrap().etag = Some("\"tag\"".into());
+        run(&mut trial, "gone", 20, 100, false);
+        trial.retain(&["kept".to_string()]);
+        assert!(trial.is_bad("bad"));
+        assert!(!trial.builds.contains_key("gone"));
+        assert_eq!(trial.bad_etags(), vec!["\"tag\""]);
+        let text = serde_json::to_string(&trial).unwrap();
+        assert_eq!(serde_json::from_str::<Trial>(&text).unwrap(), trial);
+    }
+}

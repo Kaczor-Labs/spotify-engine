@@ -1,7 +1,6 @@
 //! Private stdio bridge. The shell owns its lifetime; no network listener or
 //! authentication tokens are exposed to other local applications.
 use super::{SpotifyApiError, device_login::PendingLogin, router, session};
-use crate::config::BackendConfig;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -11,6 +10,8 @@ use tokio::{
     sync::mpsc,
     task::JoinSet,
 };
+
+const MAX_LINE_BYTES: usize = 1_048_576;
 
 #[derive(Deserialize)]
 struct Request {
@@ -171,11 +172,72 @@ fn resolve_pages(value: &mut Value, path: &str, query: &[(&str, String)]) {
         _ => {}
     }
 }
-pub async fn serve(config: BackendConfig) -> Result<()> {
-    session::configure(config);
+/// How the bridge runs for one host.
+pub struct Options {
+    pub session: session::SessionConfig,
+    /// Exit after this long with no request in flight; zero never exits.
+    pub idle_timeout: Duration,
+}
+
+pub async fn serve(options: Options) -> Result<()> {
+    session::configure(options.session);
+    serve_io(
+        BufReader::new(tokio::io::stdin()),
+        tokio::io::stdout(),
+        options.idle_timeout,
+    )
+    .await
+}
+
+/// Reads newline-terminated requests holding at most [`MAX_LINE_BYTES`].
+/// State lives here, not in the future, so a cancelled `next` loses nothing.
+#[derive(Default)]
+struct LineReader {
+    line: Vec<u8>,
+    oversized: bool,
+}
+
+impl LineReader {
+    /// `Some(None)` is a line that was too long and was discarded.
+    async fn next<R: tokio::io::AsyncBufRead + Unpin>(
+        &mut self,
+        input: &mut R,
+    ) -> std::io::Result<Option<Option<Vec<u8>>>> {
+        loop {
+            let chunk = input.fill_buf().await?;
+            if chunk.is_empty() {
+                let oversized = std::mem::take(&mut self.oversized);
+                return Ok(match std::mem::take(&mut self.line) {
+                    _ if oversized => Some(None),
+                    line if line.is_empty() => None,
+                    line => Some(Some(line)),
+                });
+            }
+            let end = chunk.iter().position(|&byte| byte == b'\n');
+            let part = &chunk[..end.unwrap_or(chunk.len())];
+            if !self.oversized && self.line.len() + part.len() <= MAX_LINE_BYTES {
+                self.line.extend_from_slice(part);
+            } else {
+                self.oversized = true;
+                self.line = Vec::new();
+            }
+            let used = end.map_or(chunk.len(), |end| end + 1);
+            input.consume(used);
+            if end.is_some() {
+                let line = std::mem::take(&mut self.line);
+                return Ok(Some((!std::mem::take(&mut self.oversized)).then_some(line)));
+            }
+        }
+    }
+}
+
+async fn serve_io<R, W>(input: R, mut output: W, idle_timeout: Duration) -> Result<()>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (tx, mut rx) = mpsc::channel::<Value>(32);
     let writer = tokio::spawn(async move {
-        let mut output = tokio::io::stdout();
         while let Some(message) = rx.recv().await {
             let mut bytes = serde_json::to_vec(&message)?;
             bytes.push(b'\n');
@@ -184,23 +246,32 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
         }
         Ok::<_, anyhow::Error>(())
     });
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
+    let mut input = input;
+    let mut reader = LineReader::default();
     let mut jobs = JoinSet::new();
     let mut aborts = std::collections::HashMap::<u64, tokio::task::AbortHandle>::new();
+    let idle = |from: tokio::time::Instant| from + idle_timeout;
+    let mut idle_at = idle(tokio::time::Instant::now());
     loop {
         let line = tokio::select! {
-            line = input.next_line() => line?,
-            _ = jobs.join_next(), if !jobs.is_empty() => continue,
+            line = reader.next(&mut input) => line?,
+            _ = jobs.join_next(), if !jobs.is_empty() => {
+                idle_at = idle(tokio::time::Instant::now());
+                continue;
+            }
+            // A host that forgot to close stdin must not keep the session alive.
+            _ = tokio::time::sleep_until(idle_at), if !idle_timeout.is_zero() && jobs.is_empty() => {
+                log::info!("no request for {}s; exiting", idle_timeout.as_secs());
+                break;
+            }
         };
+        idle_at = idle(tokio::time::Instant::now());
         let Some(line) = line else {
             break;
         };
-        if line.len() > 1_048_576 {
-            break;
-        }
-        let request: Request = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(_) => {
+        let request: Request = match line.as_deref().map(serde_json::from_slice) {
+            Some(Ok(request)) => request,
+            _ => {
                 tx.send(response(0, 400, Value::Null, "Invalid native request"))
                     .await?;
                 continue;
@@ -274,6 +345,101 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bridge(idle_timeout: u64) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        let (host, engine) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(engine);
+        let served = tokio::spawn(serve_io(
+            BufReader::new(read),
+            write,
+            Duration::from_secs(idle_timeout),
+        ));
+        (host, served)
+    }
+
+    async fn exits_within(seconds: u64, served: tokio::task::JoinHandle<Result<()>>) {
+        tokio::time::timeout(Duration::from_secs(seconds), served)
+            .await
+            .expect("the bridge must exit")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_bridge_exits_cleanly_while_stdin_stays_open() {
+        let (host, served) = bridge(300);
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(!served.is_finished(), "still inside the idle window");
+        exits_within(2, served).await;
+        drop(host);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_restarts_the_idle_window() {
+        let (mut host, served) = bridge(300);
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        host.write_all(b"not json\n").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(299)).await;
+        assert!(!served.is_finished(), "the request restarted the window");
+        exits_within(2, served).await;
+        let mut reply = String::new();
+        BufReader::new(host).read_line(&mut reply).await.unwrap();
+        assert!(reply.contains(r#""status":400"#), "{reply}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_idle_timeout_waits_for_stdin_to_close() {
+        let (host, served) = bridge(0);
+        tokio::time::sleep(Duration::from_secs(86_400)).await;
+        assert!(!served.is_finished(), "zero disables the idle exit");
+        drop(host);
+        exits_within(1, served).await;
+    }
+
+    async fn oversized_then(tail: &'static [u8]) -> Vec<String> {
+        let (host, served) = bridge(0);
+        let (read, mut write) = tokio::io::split(host);
+        let writer = tokio::spawn(async move {
+            write
+                .write_all(&vec![b'x'; MAX_LINE_BYTES + 10])
+                .await
+                .unwrap();
+            write.write_all(tail).await.unwrap();
+            write.shutdown().await.unwrap();
+        });
+        let mut replies = Vec::new();
+        let mut lines = BufReader::new(read).lines();
+        let read_all = async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                replies.push(line);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), read_all)
+            .await
+            .expect("the bridge must keep reading and then close");
+        writer.await.unwrap();
+        exits_within(1, served).await;
+        replies
+    }
+
+    #[tokio::test]
+    async fn an_oversized_line_gets_a_400_and_the_next_request_still_works() {
+        let replies = oversized_then(b"\n{\"id\":7,\"command\":\"cancel_request\"}\n").await;
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        assert!(replies[0].contains(r#""status":400"#), "{}", replies[0]);
+        assert!(
+            replies[1].contains(r#""id":7"#) && replies[1].contains(r#""status":200"#),
+            "{}",
+            replies[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_stream_without_a_newline_gets_a_400_and_ends() {
+        let replies = oversized_then(b"").await;
+        assert_eq!(replies.len(), 1, "{replies:?}");
+        assert!(replies[0].contains(r#""status":400"#), "{}", replies[0]);
+    }
     #[test]
     fn a_refused_login_keeps_its_status() {
         use session::Unavailable::{NoLogin, NotPremium, Offline};
