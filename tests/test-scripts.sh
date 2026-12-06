@@ -426,9 +426,11 @@ TEST_OMARCHY_LOG="$omarchy_log" \
   "$source_root/scripts/uninstall.sh" >/dev/null
 [[ $(grep -c '^plugin remove quickshell.spotify --yes$' "$omarchy_log") -eq 1 ]]
 
-mkdir -p "$runtime_state/omarchy-spotify/oauth" "$runtime_cache/spotifyd/oauth"
+mkdir -p "$runtime_state/omarchy-spotify/oauth/pending" "$runtime_cache/spotifyd/oauth"
 printf '%s\n' '{"mock":"credential"}' \
   >"$runtime_state/omarchy-spotify/oauth/credentials.json"
+printf '%s\n' '{"mock":"pending-credential"}' \
+  >"$runtime_state/omarchy-spotify/oauth/pending/credentials.json"
 printf '%s\n' '{"mock":"legacy-credential"}' \
   >"$runtime_cache/spotifyd/oauth/credentials.json"
 XDG_CACHE_HOME="$runtime_cache" \
@@ -439,6 +441,7 @@ XDG_CACHE_HOME="$runtime_cache" \
 XDG_STATE_HOME="$runtime_state" \
   "$source_root/scripts/spotifyd-logout.sh"
 [[ ! -e $runtime_state/omarchy-spotify/oauth/credentials.json ]]
+[[ ! -e $runtime_state/omarchy-spotify/oauth/pending/credentials.json ]]
 [[ ! -e $runtime_cache/spotifyd/oauth/credentials.json ]]
 if XDG_CACHE_HOME="$runtime_cache" XDG_STATE_HOME="$runtime_state" \
     "$source_root/scripts/playback-runtime.sh" credentials; then
