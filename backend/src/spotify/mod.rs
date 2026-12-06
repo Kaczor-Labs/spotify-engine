@@ -23,9 +23,13 @@ pub async fn authenticate(config: crate::config::BackendConfig) -> anyhow::Resul
         pending.url(),
         pending.code()
     );
-    let _ = std::process::Command::new("xdg-open")
-        .arg(pending.url())
-        .spawn();
+    let _ = std::process::Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+    .arg(pending.url())
+    .spawn();
     let credentials = pending.finish().await?;
     session::log_in(credentials)
         .await

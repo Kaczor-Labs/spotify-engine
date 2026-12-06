@@ -4,6 +4,11 @@ use anyhow::{Context, Result, bail};
 use librespot_playback::config::Bitrate;
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_os = "macos")]
+pub const AUDIO_BACKEND: &str = "coreaudio";
+#[cfg(not(target_os = "macos"))]
+pub const AUDIO_BACKEND: &str = "pulseaudio";
+
 #[derive(Clone, Debug, Deserialize, Default)]
 struct ConfigFile {
     #[serde(default)]
@@ -73,9 +78,9 @@ impl BackendConfig {
             value => bail!("unsupported bitrate {value}; expected 96, 160, or 320"),
         };
 
-        let backend = global.backend.unwrap_or_else(|| "pulseaudio".to_string());
-        if backend != "pulseaudio" {
-            bail!("unsupported audio backend {backend:?}; expected \"pulseaudio\"");
+        let backend = global.backend.unwrap_or_else(|| AUDIO_BACKEND.to_string());
+        if backend != AUDIO_BACKEND {
+            bail!("unsupported audio backend {backend:?}; expected {AUDIO_BACKEND:?}");
         }
 
         let cache_root = global.cache_path.unwrap_or_else(default_cache_root);
@@ -170,7 +175,7 @@ mod tests {
         let mut file = fs::File::create(&path).unwrap();
         writeln!(
             file,
-            "[global]\ndevice_name=\"Test Device\"\nbackend=\"pulseaudio\"\nbitrate=320\nautoplay=true\nno_audio_cache=false\nmax_cache_size=42"
+            "[global]\ndevice_name=\"Test Device\"\nbackend=\"{AUDIO_BACKEND}\"\nbitrate=320\nautoplay=true\nno_audio_cache=false\nmax_cache_size=42"
         )
         .unwrap();
 

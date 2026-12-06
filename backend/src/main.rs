@@ -1,6 +1,9 @@
 mod config;
+#[cfg(target_os = "macos")]
+mod coreaudio_sink;
 mod engine;
 mod failure;
+#[cfg(target_os = "linux")]
 mod mpris;
 mod protocol;
 mod socket;
@@ -12,9 +15,15 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use protocol::{BackendState, Lifecycle};
-use tokio::sync::watch;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 
 use crate::{config::BackendConfig, state::StateStore};
+
+/// Long enough for Spirc to tell Spotify this device is leaving.
+const GOODBYE: std::time::Duration = std::time::Duration::from_millis(500);
 
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -29,6 +38,9 @@ struct Cli {
     /// Override the configured Connect device name (useful for parallel A/B testing).
     #[arg(long, global = true)]
     device_name: Option<String>,
+    /// Stop when standard input closes, so the daemon never outlives the app that launched it.
+    #[arg(long, global = true)]
+    exit_with_host: bool,
     #[command(subcommand)]
     action: Option<Action>,
 }
@@ -110,14 +122,25 @@ async fn launch(cli: Cli) -> Result<()> {
     run(
         config,
         cli.socket_path.unwrap_or_else(config::default_socket_path),
+        cli.exit_with_host,
     )
     .await
 }
 
-async fn run(config: BackendConfig, socket_path: PathBuf) -> Result<()> {
+async fn run(config: BackendConfig, socket_path: PathBuf, exit_with_host: bool) -> Result<()> {
     let state = StateStore::new(BackendState::default());
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut runtime = match engine::start(config, state.clone()).await {
+    if exit_with_host {
+        watch_host(shutdown_tx.clone());
+    }
+    let mut terminate = signal(SignalKind::terminate()).context("failed to listen for SIGTERM")?;
+    let mut requested_shutdown = shutdown_rx.clone();
+    let started = tokio::select! {
+        started = engine::start(config, state.clone()) => started,
+        _ = requested_shutdown.wait_for(|stop| *stop) => return Ok(()),
+        _ = terminate.recv() => return Ok(()),
+    };
+    let mut runtime = match started {
         Ok(runtime) => runtime,
         Err(error) => {
             state.update(|current| {
@@ -137,18 +160,21 @@ async fn run(config: BackendConfig, socket_path: PathBuf) -> Result<()> {
     )
     .await?;
     failure::clear(&socket_path);
+    #[cfg(target_os = "linux")]
     let mut mpris_task = tokio::spawn(mpris::serve(
         state.clone(),
         runtime.commands.clone(),
         shutdown_tx.clone(),
     ));
+    #[cfg(not(target_os = "linux"))]
+    let mut mpris_task = tokio::spawn(std::future::pending::<Result<()>>());
 
-    let mut requested_shutdown = shutdown_rx.clone();
     tokio::select! {
         signal = tokio::signal::ctrl_c() => {
             signal.context("failed to wait for termination signal")?;
         }
-        _ = requested_shutdown.changed() => {}
+        _ = terminate.recv() => {}
+        _ = requested_shutdown.wait_for(|stop| *stop) => {}
         result = runtime.wait_done() => {
             result.context("librespot engine stopped")?;
             anyhow::bail!("librespot engine stopped unexpectedly");
@@ -169,6 +195,17 @@ async fn run(config: BackendConfig, socket_path: PathBuf) -> Result<()> {
         current.playback = crate::protocol::PlaybackStatus::Stopped;
         true
     });
+    let _ = tokio::time::timeout(GOODBYE, runtime.wait_done()).await;
+    #[cfg(not(target_os = "linux"))]
+    mpris_task.abort();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), mpris_task).await;
     Ok(())
+}
+
+/// A plain thread: a Tokio stdin read would hold the runtime open at shutdown.
+fn watch_host(shutdown: watch::Sender<bool>) {
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = shutdown.send(true);
+    });
 }

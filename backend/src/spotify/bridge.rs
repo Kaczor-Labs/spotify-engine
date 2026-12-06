@@ -30,6 +30,13 @@ struct Request {
 fn response(id: u64, status: u16, data: Value, error: &str) -> Value {
     json!({"type":"response","id":id,"status":status,"data":data,"error":error})
 }
+/// A Spotify refusal keeps its own status; anything else is "try again later".
+fn failure(id: u64, error: &anyhow::Error) -> Value {
+    let status = error
+        .downcast_ref::<SpotifyApiError>()
+        .map_or(503, |refusal| refusal.status.as_u16());
+    response(id, status, Value::Null, &error.to_string())
+}
 fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String)>)> {
     let url = url::Url::parse(&format!(
         "https://api.spotify.com/v1{}",
@@ -76,12 +83,12 @@ async fn handle(request: &Request) -> Result<Value> {
         "status" => match session::current().await {
             Ok(_) => Ok(json!({"logged_in":true})),
             Err(session::Unavailable::NoLogin) => Ok(json!({"logged_in":false})),
-            Err(reason) => bail!("{}", reason.message()),
+            Err(reason) => Err(router::unavailable_error(reason)),
         },
         "token" => {
             let session = session::current()
                 .await
-                .map_err(|e| anyhow::anyhow!(e.message()))?;
+                .map_err(router::unavailable_error)?;
             let token = session.session().login5().auth_token().await?;
             Ok(json!({"token":token.access_token}))
         }
@@ -243,7 +250,7 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
                     let pending = PendingLogin::start().await?;
                     tx.send(json!({"type":"pairing","id":request.id,"url":pending.url(),"code":pending.code()})).await?;
                     let credentials = pending.finish().await?;
-                    session::log_in(credentials).await.map_err(|e| anyhow::anyhow!(e.message()))?;
+                    session::log_in(credentials).await.map_err(router::unavailable_error)?;
                     Ok(json!({"logged_in":true}))
                 }.await
             } else {
@@ -252,10 +259,7 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
             };
             let message = match result {
                 Ok(data) => response(request.id,200,data,""),
-                Err(error) => {
-                    let status = error.downcast_ref::<SpotifyApiError>().map(|e| e.status.as_u16()).unwrap_or(503);
-                    response(request.id,status,Value::Null,&error.to_string())
-                }
+                Err(error) => failure(request.id, &error),
             };
             let _ = tx.send(message).await;
         });
@@ -270,6 +274,19 @@ pub async fn serve(config: BackendConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_refused_login_keeps_its_status() {
+        use session::Unavailable::{NoLogin, NotPremium, Offline};
+        let reply = |reason| failure(7, &router::unavailable_error(reason));
+        assert_eq!(
+            reply(NotPremium),
+            json!({"type":"response","id":7,"status":403,"data":null,
+                   "error":"403 Forbidden: Spotify Premium is required"})
+        );
+        assert_eq!(reply(NoLogin)["status"], 401);
+        assert_eq!(reply(Offline)["status"], 503);
+        assert_eq!(failure(7, &anyhow::anyhow!("timed out"))["status"], 503);
+    }
     #[test]
     fn pagination_is_local_and_preserves_query() {
         let (path, query) = route_input(

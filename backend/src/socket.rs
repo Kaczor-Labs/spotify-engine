@@ -1,4 +1,8 @@
-use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{
+    fs, io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -12,6 +16,24 @@ use crate::{
     protocol::{PROTOCOL_VERSION, ProtocolError, Request, ServerMessage},
     state::StateStore,
 };
+
+/// The runtime directory is the engine's alone: 0700 and never a symlink.
+pub(crate) fn private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if !found.file_type().is_dir() => Err(io::Error::other(
+            "the runtime directory must be a real directory",
+        )),
+        Ok(found) if found.permissions().mode() & 0o077 != 0 => {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path),
+        Err(error) => Err(error),
+    }
+}
 
 pub struct SocketGuard {
     path: PathBuf,
@@ -32,8 +54,8 @@ pub async fn serve(
     let parent = path
         .parent()
         .context("backend socket path has no parent directory")?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create socket directory {}", parent.display()))?;
+    private_dir(parent)
+        .with_context(|| format!("failed to secure socket directory {}", parent.display()))?;
     if path.exists() {
         fs::remove_file(&path)
             .with_context(|| format!("failed to remove stale socket {}", path.display()))?;
@@ -180,4 +202,54 @@ async fn write_encoded(
         .await
         .context("failed to write backend message")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("spotify-socket-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_missing_runtime_directory_is_created_private() {
+        let root = scratch("missing");
+        let runtime = root.join("nested/runtime");
+        private_dir(&runtime).unwrap();
+        assert_eq!(mode(&runtime), 0o700);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_open_runtime_directory_is_closed_to_other_users() {
+        let root = scratch("open");
+        let runtime = root.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&runtime).unwrap();
+        assert_eq!(mode(&runtime), 0o700);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_runtime_directory_is_refused() {
+        let root = scratch("symlink");
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(private_dir(&link).is_err());
+        assert_eq!(mode(&target), 0o755);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

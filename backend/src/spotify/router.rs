@@ -171,7 +171,7 @@ pub async fn route(
     Box::pin(run(&session, route, query, body)).await
 }
 
-fn unavailable_error(reason: session::Unavailable) -> anyhow::Error {
+pub(super) fn unavailable_error(reason: session::Unavailable) -> anyhow::Error {
     let status = match reason {
         session::Unavailable::NoLogin => StatusCode::UNAUTHORIZED,
         session::Unavailable::NotPremium => StatusCode::FORBIDDEN,

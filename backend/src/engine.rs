@@ -15,9 +15,11 @@ use librespot_core::{
     session::Session,
 };
 use librespot_metadata::audio::{AudioItem, UniqueFields};
+#[cfg(not(target_os = "macos"))]
+use librespot_playback::config::AudioFormat;
 use librespot_playback::{
     audio_backend,
-    config::{AudioFormat, PlayerConfig},
+    config::PlayerConfig,
     mixer::{self, MixerConfig},
     player::{Player, PlayerEvent},
 };
@@ -81,18 +83,30 @@ pub async fn start(config: BackendConfig, state: StateStore) -> Result<EngineRun
     };
     player_config.gapless = true;
 
-    let sink_builder = audio_backend::find(Some("pulseaudio".to_string()))
+    #[cfg(not(target_os = "macos"))]
+    let sink_builder = audio_backend::find(Some(crate::config::AUDIO_BACKEND.to_string()))
         .ok_or_else(|| anyhow!("pulseaudio backend was not compiled in"))?;
     let mixer_builder = mixer::find(Some("softvol"))
         .ok_or_else(|| anyhow!("soft volume mixer was not compiled in"))?;
     let mixer = mixer_builder(MixerConfig::default()).context("failed to create soft mixer")?;
     let session = Session::new(session_config.clone(), Some(runtime_cache.clone()));
-    let audio_device = config.audio_device.clone();
+    #[cfg(not(target_os = "macos"))]
+    let open_sink = {
+        let audio_device = config.audio_device.clone();
+        move || sink_builder(audio_device.clone(), AudioFormat::S16)
+    };
+    #[cfg(target_os = "macos")]
+    let open_sink = {
+        if config.audio_device.is_some() {
+            log::warn!("the device setting is ignored on macOS: audio follows the system output");
+        }
+        || -> Box<dyn audio_backend::Sink> { Box::new(crate::coreaudio_sink::CoreAudioSink::new()) }
+    };
     let player = Player::new(
         player_config,
         session.clone(),
         mixer.get_soft_volume(),
-        move || sink_builder(audio_device.clone(), AudioFormat::S16),
+        open_sink,
     );
     let events = player.get_player_event_channel();
 
@@ -597,6 +611,7 @@ pub async fn authenticate(config: &BackendConfig, _oauth_port: u16) -> Result<()
     crate::spotify::authenticate(config.clone()).await
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn send_without_reply(commands: &EngineSender, command: Command) -> Result<(), ProtocolError> {
     match commands.try_send(EngineRequest {
         command,

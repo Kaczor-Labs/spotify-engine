@@ -42,7 +42,7 @@ pub fn record(socket: &Path, failure: Failure) -> std::io::Result<()> {
     let parent = socket
         .parent()
         .ok_or_else(|| std::io::Error::other("missing runtime directory"))?;
-    fs::create_dir_all(parent)?;
+    crate::socket::private_dir(parent)?;
     let temporary = parent.join(format!("startup-error.{}.tmp", std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
