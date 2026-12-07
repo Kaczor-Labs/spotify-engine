@@ -311,8 +311,8 @@ pub fn playlist(id: &str, info: PlaylistInfo) -> Value {
 
 /// A Web API page. `next` is set while items remain, as callers loop on it.
 pub fn page(items: Vec<Value>, offset: usize, limit: usize, total: usize, url: &PageUrl) -> Value {
-    let next = (offset + items.len() < total && !items.is_empty())
-        .then(|| url.with("offset", &(offset + items.len()).to_string()));
+    let end = offset.saturating_add(items.len());
+    let next = (end < total && !items.is_empty()).then(|| url.with("offset", &end.to_string()));
     json!({
       "href": "",
       "items": items,

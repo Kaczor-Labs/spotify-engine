@@ -177,11 +177,12 @@ impl InFlight {
         id: u64,
         job: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), (u16, &'static str)> {
+        while self.jobs.try_join_next().is_some() {}
         self.handles.retain(|_, handle| !handle.is_finished());
         if self.handles.contains_key(&id) {
             return Err((409, "A request with this id is still running"));
         }
-        if self.jobs.len() >= MAX_JOBS {
+        if self.handles.len() >= MAX_JOBS {
             return Err((503, "Spotify is busy. Try again."));
         }
         self.handles.insert(id, self.jobs.spawn(job));
@@ -513,6 +514,31 @@ mod tests {
         assert!(
             in_flight.start(1, async {}).is_ok(),
             "an aborted id is free"
+        );
+        in_flight.abort_all().await;
+    }
+
+    #[tokio::test]
+    async fn finished_and_cancelled_requests_free_their_slots() {
+        let mut in_flight = InFlight::default();
+        for id in 1..=MAX_JOBS as u64 {
+            assert!(in_flight.start(id, async {}).is_ok());
+        }
+        while !in_flight.handles.values().all(AbortHandle::is_finished) {
+            tokio::task::yield_now().await;
+        }
+        for id in 1..=MAX_JOBS as u64 {
+            assert!(
+                in_flight.start(id, std::future::pending()).is_ok(),
+                "a finished request still takes a slot"
+            );
+        }
+        for id in 1..=MAX_JOBS as u64 {
+            in_flight.cancel(id);
+        }
+        assert!(
+            in_flight.start(99, async {}).is_ok(),
+            "a cancelled request still takes a slot"
         );
         in_flight.abort_all().await;
     }
