@@ -2,25 +2,25 @@
 //! Playback state and remote control through connect-state. A hidden observer
 //! device keeps the account's device cluster, pushed by the dealer, in memory.
 
-use super::json;
-use super::metadata::get_many;
-use super::router::{api_error, query_value, upstream_error};
+use super::api::{Query, api_error, upstream_error};
+use super::json::Uri;
+use super::metadata;
 use super::session::SpotifySession;
+use super::transport::NativeApi;
+use crate::platform::PlaybackClock;
 use anyhow::anyhow;
 use futures::StreamExt;
 use librespot_core::dealer::protocol::{Message, TransferOptions};
 use librespot_core::session::Session;
 use librespot_core::spclient::TransferRequest;
-use librespot_metadata::{Episode, Track};
 use librespot_protocol::connect::{
     Capabilities, Cluster, ClusterUpdate, Device, DeviceInfo, MemberType, PutStateReason,
     PutStateRequest,
 };
 use librespot_protocol::devices::DeviceType;
-use protobuf::{EnumOrUnknown, Message as _, MessageField};
+use protobuf::{EnumOrUnknown, MessageField};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,7 +32,11 @@ pub struct Observer {
 }
 
 impl Observer {
-    pub async fn start(session: &Session) -> anyhow::Result<Arc<Self>> {
+    pub async fn start(
+        session: &Session,
+        api: NativeApi,
+        device_name: String,
+    ) -> anyhow::Result<Arc<Self>> {
         let mut connection_ids =
             session
                 .dealer()
@@ -54,7 +58,7 @@ impl Observer {
             .ok_or_else(|| anyhow!("dealer closed"))??;
         session.set_connection_id(&connection_id);
         let observer = Arc::new(Self {
-            cluster: Mutex::new(register(session).await?),
+            cluster: Mutex::new(register(&api, session, &device_name).await?),
         });
 
         let weak = Arc::downgrade(&observer);
@@ -65,7 +69,7 @@ impl Observer {
                   id = connection_ids.next() => match id {
                     Some(Ok(id)) => {
                       session.set_connection_id(&id);
-                      match register(&session).await {
+                      match register(&api, &session, &device_name).await {
                         Ok(cluster) => Some(cluster),
                         Err(e) => {
                           log::warn!("connect-state observer failed to register again: {e:#}");
@@ -73,12 +77,18 @@ impl Observer {
                         }
                       }
                     }
-                    Some(Err(_)) => None,
+                    Some(Err(error)) => {
+                      log::warn!("connect-state observer got a bad connection id: {error}");
+                      None
+                    }
                     None => break,
                   },
                   update = updates.next() => match update {
                     Some(Ok(mut update)) => update.cluster.take(),
-                    Some(Err(_)) => None,
+                    Some(Err(error)) => {
+                      log::warn!("connect-state observer got a bad cluster update: {error}");
+                      None
+                    }
                     None => break,
                   },
                 };
@@ -114,7 +124,11 @@ impl Observer {
 }
 
 /// Registers this session as a hidden observer and returns the cluster.
-async fn register(session: &Session) -> anyhow::Result<Cluster> {
+async fn register(
+    api: &NativeApi,
+    session: &Session,
+    device_name: &str,
+) -> anyhow::Result<Cluster> {
     let request = PutStateRequest {
         member_type: EnumOrUnknown::new(MemberType::CONNECT_STATE),
         put_state_reason: EnumOrUnknown::new(PutStateReason::NEW_DEVICE),
@@ -122,7 +136,7 @@ async fn register(session: &Session) -> anyhow::Result<Cluster> {
         device: MessageField::some(Device {
             device_info: MessageField::some(DeviceInfo {
                 device_id: session.device_id().to_string(),
-                name: super::session::device_name().into(),
+                name: device_name.into(),
                 client_id: session.client_id(),
                 device_type: EnumOrUnknown::new(DeviceType::OBSERVER),
                 capabilities: MessageField::some(Capabilities {
@@ -141,12 +155,9 @@ async fn register(session: &Session) -> anyhow::Result<Cluster> {
         }),
         ..Default::default()
     };
-    let bytes = session
-        .spclient()
-        .put_connect_state_request(&request)
+    api.put_connect_state(&request)
         .await
-        .map_err(upstream_error)?;
-    Ok(Cluster::parse_from_bytes(&bytes)?)
+        .map_err(upstream_error)
 }
 
 fn device_type(device_type: DeviceType) -> &'static str {
@@ -201,7 +212,7 @@ fn visible_devices<'a>(
 }
 
 fn context_kind(uri: &str) -> &str {
-    uri.split(':').nth(1).unwrap_or("unknown")
+    Uri::parse(uri).map_or("unknown", |uri| uri.kind)
 }
 
 fn repeat_state(cluster: &Cluster) -> &'static str {
@@ -218,57 +229,35 @@ fn repeat_state(cluster: &Cluster) -> &'static str {
 /// The position now, from the position the device reported and when.
 fn progress_ms(cluster: &Cluster, now_ms: i64) -> i64 {
     let state = &cluster.player_state;
-    let mut position = state.position_as_of_timestamp;
-    if state.is_playing && !state.is_paused {
-        let speed = if state.playback_speed > 0.0 {
-            state.playback_speed
-        } else {
-            1.0
-        };
-        position += ((now_ms - state.timestamp).max(0) as f64 * speed) as i64;
+    let speed = match state.is_playing && !state.is_paused {
+        false => 0.0,
+        true if state.playback_speed > 0.0 => state.playback_speed,
+        true => 1.0,
+    };
+    PlaybackClock {
+        position_ms: state.position_as_of_timestamp,
+        timestamp_ms: state.timestamp,
+        speed,
     }
-    if state.duration > 0 {
-        position = position.min(state.duration);
-    }
-    position.max(0)
-}
-
-async fn playable(session: &SpotifySession, uri: &str) -> anyhow::Result<Option<Value>> {
-    let uris = [uri.to_string()];
-    Ok(if uri.starts_with("spotify:track:") {
-        get_many::<Track>(session, &uris)
-            .await?
-            .pop()
-            .flatten()
-            .map(|t| json::track_full(&t))
-    } else if uri.starts_with("spotify:episode:") {
-        get_many::<Episode>(session, &uris)
-            .await?
-            .pop()
-            .flatten()
-            .map(|e| json::episode_full(&e))
-    } else {
-        None
-    })
-}
-
-async fn observer(session: &SpotifySession) -> anyhow::Result<Arc<Observer>> {
-    session.observer().await
+    .within(now_ms, state.duration)
 }
 
 /// `GET me/player`: no body when no device is active, as the Web API answers 204.
 pub async fn playback_state(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = observer(session).await?.cluster();
+    let cluster = session.observer().await?.cluster();
     let Some(device) = cluster.device.get(&cluster.active_device_id) else {
         return Ok(Value::Null);
     };
     let state = &cluster.player_state;
     let track_uri = state.track.uri.as_str();
-    let item = playable(session, track_uri).await?;
-    let kind = if track_uri.starts_with("spotify:episode:") {
-        "episode"
-    } else {
-        "track"
+    let item = metadata::playables(session, &[track_uri.to_string()])
+        .await?
+        .remove(track_uri);
+    let kind = match Uri::parse(track_uri) {
+        Some(Uri {
+            kind: "episode", ..
+        }) => "episode",
+        _ => "track",
     };
     let context = (!state.context_uri.is_empty()).then(|| {
         json!({
@@ -293,7 +282,7 @@ pub async fn playback_state(session: &SpotifySession) -> anyhow::Result<Value> {
 }
 
 pub async fn devices(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = observer(session).await?.cluster();
+    let cluster = session.observer().await?.cluster();
     let own_id = session.session().device_id().to_string();
     let devices: Vec<Value> = visible_devices(&cluster, &own_id)
         .map(|(id, info)| device_json(id, info, *id == cluster.active_device_id))
@@ -302,57 +291,34 @@ pub async fn devices(session: &SpotifySession) -> anyhow::Result<Value> {
 }
 
 pub async fn queue(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = observer(session).await?.cluster();
+    let cluster = session.observer().await?.cluster();
     let state = &cluster.player_state;
-    let uris: Vec<String> = state
+    let next: Vec<String> = state
         .next_tracks
         .iter()
         .map(|track| track.uri.clone())
-        .filter(|uri| uri.starts_with("spotify:track:") || uri.starts_with("spotify:episode:"))
+        .filter(|uri| metadata::is_playable(uri))
         .take(QUEUE_LENGTH)
         .collect();
+    let current = &state.track.uri;
+    let found = metadata::playables(
+        session,
+        &[next.as_slice(), std::slice::from_ref(current)].concat(),
+    )
+    .await?;
     Ok(json!({
-      "currently_playing": playable(session, &state.track.uri).await?,
-      "queue": playables(session, &uris).await?,
+      "currently_playing": found.get(current),
+      "queue": next.iter().filter_map(|uri| found.get(uri)).collect::<Vec<_>>(),
     }))
 }
 
-/// The tracks and episodes of `uris` in order, one batched lookup per kind.
-async fn playables(session: &SpotifySession, uris: &[String]) -> anyhow::Result<Vec<Value>> {
-    let (tracks, episodes): (Vec<String>, Vec<String>) = uris
-        .iter()
-        .cloned()
-        .partition(|uri| uri.starts_with("spotify:track:"));
-    let mut found: HashMap<&str, Value> = HashMap::new();
-    for (uri, track) in tracks
-        .iter()
-        .zip(get_many::<Track>(session, &tracks).await?)
-    {
-        if let Some(track) = track {
-            found.insert(uri, json::track_full(&track));
-        }
-    }
-    for (uri, episode) in episodes
-        .iter()
-        .zip(get_many::<Episode>(session, &episodes).await?)
-    {
-        if let Some(episode) = episode {
-            found.insert(uri, json::episode_full(&episode));
-        }
-    }
-    Ok(uris
-        .iter()
-        .filter_map(|uri| found.get(uri.as_str()).cloned())
-        .collect())
-}
-
 /// A device that refuses a command answers 403, which the Web API words as a
-/// restriction; the app's error handling matches on those words.
+/// restriction.
 fn command_error(error: librespot_core::Error) -> anyhow::Error {
     if error.kind == librespot_core::error::ErrorKind::PermissionDenied {
         return api_error(
             StatusCode::FORBIDDEN,
-            r#"{"error":{"status":403,"message":"Player command failed: Restriction violated","reason":"UNKNOWN"}}"#,
+            "Player command failed: Restriction violated",
         );
     }
     upstream_error(error)
@@ -361,23 +327,48 @@ fn command_error(error: librespot_core::Error) -> anyhow::Error {
 fn no_active_device() -> anyhow::Error {
     api_error(
         StatusCode::NOT_FOUND,
-        r#"{"error":{"status":404,"message":"Player command failed: No active device found","reason":"NO_ACTIVE_DEVICE"}}"#,
+        "Player command failed: No active device found",
     )
 }
 
-/// The device a command goes to: `device_id` from the query, else the active one.
-fn target(cluster: &Cluster, query: &[(&str, String)]) -> anyhow::Result<String> {
-    match explicit_device(query)? {
-        Some(id) => Ok(id.to_string()),
-        _ if !cluster.active_device_id.is_empty() => Ok(cluster.active_device_id.clone()),
-        _ => Err(no_active_device()),
+/// The device a command goes to, and the observer when one is running.
+struct Target {
+    id: String,
+    /// The caller named the device; it may not be the active one yet.
+    named: bool,
+    observer: Option<Arc<Observer>>,
+}
+
+/// `device_id` from the query, else the active device. A named device needs
+/// no cluster, so the dealer observer is not started for it.
+async fn resolve_target(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Target> {
+    if let Some(id) = explicit_device(query)? {
+        return Ok(Target {
+            id: id.to_string(),
+            named: true,
+            observer: session.started_observer(),
+        });
     }
+    let observer = session.observer().await?;
+    Ok(Target {
+        id: active_device(&observer.cluster())?,
+        named: false,
+        observer: Some(observer),
+    })
+}
+
+fn active_device(cluster: &Cluster) -> anyhow::Result<String> {
+    if cluster.active_device_id.is_empty() {
+        return Err(no_active_device());
+    }
+    Ok(cluster.active_device_id.clone())
 }
 
 /// The device the caller named. A command to it needs no cluster, so the
 /// dealer observer is not started for it.
-fn explicit_device<'a>(query: &'a [(&str, String)]) -> anyhow::Result<Option<&'a str>> {
-    query_value(query, "device_id")
+fn explicit_device(query: Query<'_>) -> anyhow::Result<Option<&str>> {
+    query
+        .get("device_id")
         .filter(|id| !id.is_empty())
         .map(valid_device_id)
         .transpose()
@@ -394,28 +385,28 @@ fn valid_device_id(id: &str) -> anyhow::Result<&str> {
     Ok(id)
 }
 
-async fn command(
+async fn send_command(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    target: &Target,
     command: Value,
 ) -> anyhow::Result<Value> {
-    let explicit = explicit_device(query)?;
-    let (to, observer) = match explicit {
-        Some(id) => (id.to_string(), session.started_observer()),
-        None => {
-            let observer = observer(session).await?;
-            (target(&observer.cluster(), query)?, Some(observer))
-        }
-    };
     session
         .api()
-        .send_player_command(&to, command)
+        .send_player_command(&target.id, command)
         .await
         .map_err(command_error)?;
-    if let (Some(_), Some(observer)) = (explicit, observer) {
-        observer.assume_active(&to, None);
+    if let (true, Some(observer)) = (target.named, &target.observer) {
+        observer.assume_active(&target.id, None);
     }
     Ok(Value::Null)
+}
+
+async fn command(
+    session: &SpotifySession,
+    query: Query<'_>,
+    command: Value,
+) -> anyhow::Result<Value> {
+    send_command(session, &resolve_target(session, query).await?, command).await
 }
 
 fn is_playing_on(cluster: &Cluster, device_id: &str) -> bool {
@@ -461,37 +452,34 @@ fn play_command(body: Option<&Value>) -> Option<Value> {
 
 pub async fn play(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    query: Query<'_>,
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
-    match play_command(body) {
-        Some(play) => command(session, query, play).await,
+    let target = resolve_target(session, query).await?;
+    let command = match play_command(body) {
+        Some(play) => play,
         None => {
-            let known = match explicit_device(query)? {
-                Some(_) => session.started_observer(),
-                None => Some(observer(session).await?),
-            };
-            if let Some(observer) = known {
-                let cluster = observer.cluster();
-                if is_playing_on(&cluster, &target(&cluster, query)?) {
-                    return Ok(Value::Null);
-                }
+            let observer = target.observer.as_ref();
+            if observer.is_some_and(|observer| is_playing_on(&observer.cluster(), &target.id)) {
+                return Ok(Value::Null);
             }
-            command(session, query, json!({ "endpoint": "resume" })).await
+            json!({ "endpoint": "resume" })
         }
-    }
+    };
+    send_command(session, &target, command).await
 }
 
 pub async fn simple(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    query: Query<'_>,
     endpoint: &str,
 ) -> anyhow::Result<Value> {
     command(session, query, json!({ "endpoint": endpoint })).await
 }
 
-pub async fn seek(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let position: u64 = query_value(query, "position_ms")
+pub async fn seek(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let position: u64 = query
+        .get("position_ms")
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing position_ms"))?;
     command(
@@ -502,8 +490,8 @@ pub async fn seek(session: &SpotifySession, query: &[(&str, String)]) -> anyhow:
     .await
 }
 
-pub async fn shuffle(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let state = query_value(query, "state") == Some("true");
+pub async fn shuffle(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let state = query.get("state") == Some("true");
     command(
         session,
         query,
@@ -521,44 +509,40 @@ fn repeat_flags(state: Option<&str>) -> (bool, bool) {
     }
 }
 
-pub async fn repeat(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let (context, track) = repeat_flags(query_value(query, "state"));
-    command(
+pub async fn repeat(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let (context, track) = repeat_flags(query.get("state"));
+    let target = resolve_target(session, query).await?;
+    send_command(
         session,
-        query,
+        &target,
         json!({ "endpoint": "set_repeating_context", "value": context }),
     )
     .await?;
-    command(
+    send_command(
         session,
-        query,
+        &target,
         json!({ "endpoint": "set_repeating_track", "value": track }),
     )
     .await
 }
 
-pub async fn volume(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let percent: u32 = query_value(query, "volume_percent")
+pub async fn volume(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let percent: u32 = query
+        .get("volume_percent")
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing volume_percent"))?;
-    let to = match explicit_device(query)? {
-        Some(id) => id.to_string(),
-        None => target(&observer(session).await?.cluster(), query)?,
-    };
-    let volume = remote_volume(percent);
+    let target = resolve_target(session, query).await?;
     session
         .api()
-        .set_remote_volume(&to, volume)
+        .set_remote_volume(&target.id, remote_volume(percent))
         .await
         .map_err(command_error)?;
     Ok(Value::Null)
 }
 
-pub async fn add_to_queue(
-    session: &SpotifySession,
-    query: &[(&str, String)],
-) -> anyhow::Result<Value> {
-    let uri = query_value(query, "uri")
+pub async fn add_to_queue(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let uri = query
+        .get("uri")
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing uri"))?;
     command(
         session,
@@ -597,7 +581,7 @@ fn transfer_source(cluster: &Cluster, to: &str) -> String {
 /// `PUT me/player` with `{"device_ids": [id], "play": bool}`.
 pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow::Result<Value> {
     let (to, play) = transfer_target(body)?;
-    let observer = observer(session).await?;
+    let observer = session.observer().await?;
     let from = transfer_source(&observer.cluster(), to);
     let request = TransferRequest {
         transfer_options: TransferOptions {
@@ -607,7 +591,7 @@ pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow:
     };
     session
         .api()
-        .transfer(&from, to, Some(&request))
+        .transfer(&from, to, &request)
         .await
         .map_err(command_error)?;
     observer.assume_active(to, Some(play));
@@ -616,6 +600,7 @@ pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow:
 
 #[cfg(test)]
 mod tests {
+    use super::super::api::{SpotifyApiError, pairs};
     use super::*;
 
     #[test]
@@ -638,12 +623,10 @@ mod tests {
         ] {
             assert!(valid_device_id(bad).is_err(), "{bad:?}");
         }
-        let query = [("device_id", "../foo".to_string())];
-        assert!(explicit_device(&query).is_err());
-        assert_eq!(
-            explicit_device(&[("device_id", String::new())]).unwrap(),
-            None
-        );
+        let query = pairs(&[("device_id", "../foo")]);
+        assert!(explicit_device(Query::new(&query)).is_err());
+        let empty = pairs(&[("device_id", "")]);
+        assert_eq!(explicit_device(Query::new(&empty)).unwrap(), None);
         assert!(transfer_target(Some(&json!({"device_ids": ["id?x=1"]}))).is_err());
     }
 
@@ -704,17 +687,6 @@ mod tests {
 
         let none = play_command(Some(&json!({ "context_uri": "spotify:playlist:x" }))).unwrap();
         assert_eq!(none["options"]["skip_to"], json!({}));
-    }
-
-    #[test]
-    fn only_a_named_device_skips_the_observer() {
-        let named = [("device_id", "soloist".to_string())];
-        assert_eq!(explicit_device(&named).unwrap(), Some("soloist"));
-        assert_eq!(
-            explicit_device(&[("device_id", String::new())]).unwrap(),
-            None
-        );
-        assert_eq!(explicit_device(&[]).unwrap(), None);
     }
 
     #[test]
@@ -829,17 +801,15 @@ mod tests {
 
     #[test]
     fn a_command_goes_to_the_query_device_then_the_active_one() {
+        let named = pairs(&[("device_id", "phone")]);
+        assert_eq!(explicit_device(Query::new(&named)).unwrap(), Some("phone"));
+        assert_eq!(explicit_device(Query::default()).unwrap(), None);
         let mut cluster = Cluster::new();
-        let query = [("device_id", "phone".to_string())];
-        assert_eq!(target(&cluster, &query).unwrap(), "phone");
-        let error = target(&cluster, &[]).unwrap_err();
-        assert!(error.to_string().contains("NO_ACTIVE_DEVICE"), "{error}");
+        let error = active_device(&cluster).unwrap_err();
+        let refusal = error.downcast_ref::<SpotifyApiError>().unwrap();
+        assert_eq!(refusal.status, StatusCode::NOT_FOUND);
         cluster.active_device_id = "speaker".into();
-        assert_eq!(target(&cluster, &[]).unwrap(), "speaker");
-        assert_eq!(
-            target(&cluster, &[("device_id", String::new())]).unwrap(),
-            "speaker"
-        );
+        assert_eq!(active_device(&cluster).unwrap(), "speaker");
     }
 
     #[test]
@@ -856,14 +826,15 @@ mod tests {
 
     #[test]
     fn a_refused_command_reads_as_a_web_api_restriction() {
+        let status = |error: anyhow::Error| error.downcast::<SpotifyApiError>().unwrap().status;
         let refused = command_error(librespot_core::Error::permission_denied("no"));
-        assert!(crate::spotify::is_forbidden_error(&refused));
         assert!(
             refused.to_string().contains("Restriction violated"),
             "{refused}"
         );
+        assert_eq!(status(refused), StatusCode::FORBIDDEN);
         let other = command_error(librespot_core::Error::unavailable("down"));
-        assert!(!crate::spotify::is_forbidden_error(&other));
+        assert_eq!(status(other), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[test]

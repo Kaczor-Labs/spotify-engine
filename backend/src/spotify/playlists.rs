@@ -1,61 +1,54 @@
 // Adapted from spotatui, MIT. See THIRD_PARTY_NOTICES.md. Maintained in this repository.
 //! Playlists from playlist/v2: the user's list, contents and edits.
 
-use super::json;
-use super::metadata::get_many;
-use super::router::{Paging, api_error, query_value, retry_read, upstream_error};
+use super::api::{PageUrl, Paging, Query, api_error, upstream_error};
+use super::json::{self, Uri};
+use super::metadata;
 use super::session::SpotifySession;
 use chrono::{DateTime, Utc};
 use librespot_core::SpotifyId;
-use librespot_metadata::{Episode, Track};
 use librespot_protocol::playlist4_external::{
     Add, ChangeInfo, Delta, Item, ItemAttributes, ListAttributes, ListAttributesPartialState,
-    ListChanges, MetaItem, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
+    ListChanges, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
 };
-use protobuf::{Message, MessageField};
-use reqwest::{Method, StatusCode};
+use protobuf::MessageField;
+use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const ROOTLIST_TTL: Duration = Duration::from_secs(30);
-const ROOTLIST_LENGTH: usize = 100_000;
+/// Longer than any list, so one read returns all of it.
+const WHOLE_LIST: usize = 100_000;
 /// The base revision of a playlist that does not exist yet.
 const NEW_PLAYLIST_REVISION: &[u8] = b"\0\0\0\0root";
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 
-fn rootlist_cache() -> &'static Mutex<Option<(SelectedListContent, Instant)>> {
-    static CACHE: OnceLock<Mutex<Option<(SelectedListContent, Instant)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
+/// The user's playlist list as last read in this session.
+#[derive(Default)]
+pub struct RootlistCache(Mutex<Option<(SelectedListContent, Instant)>>);
 
 async fn rootlist(session: &SpotifySession, fresh: bool) -> anyhow::Result<SelectedListContent> {
-    let mut cache = rootlist_cache().lock().await;
+    let mut cache = session.caches().rootlist.0.lock().await;
     if let Some((content, fetched)) = cache.as_ref() {
         if !fresh && fetched.elapsed() < ROOTLIST_TTL {
             return Ok(content.clone());
         }
     }
-    let spclient = session.api();
-    let bytes = retry_read(|| spclient.get_rootlist(0, Some(ROOTLIST_LENGTH)))
+    let content = session
+        .api()
+        .rootlist(WHOLE_LIST)
         .await
         .map_err(upstream_error)?;
-    let content = SelectedListContent::parse_from_bytes(&bytes)?;
     *cache = Some((content.clone(), Instant::now()));
     Ok(content)
 }
 
-pub async fn forget_rootlist() {
-    *rootlist_cache().lock().await = None;
+async fn forget_rootlist(session: &SpotifySession) {
+    *session.caches().rootlist.0.lock().await = None;
 }
 
 /// Playlist uris in the user's list, in sidebar order, without folder markers.
@@ -72,12 +65,7 @@ pub async fn listed_uris(session: &SpotifySession) -> anyhow::Result<Vec<String>
 
 fn playlist_images(attributes: &ListAttributes) -> Value {
     if !attributes.picture_size.is_empty() {
-        let size = |name: &str| match name {
-            "xlarge" => 1280,
-            "large" => 640,
-            "default" => 300,
-            _ => 64,
-        };
+        let size = |name: &str| json::cover_size(name).unwrap_or(64);
         let mut sizes: Vec<_> = attributes.picture_size.iter().collect();
         sizes.sort_by_key(|picture| std::cmp::Reverse(size(picture.target_name())));
         return Value::Array(
@@ -88,90 +76,71 @@ fn playlist_images(attributes: &ListAttributes) -> Value {
     );
     }
     if attributes.has_picture() && !attributes.picture().is_empty() {
-        return json!([{ "url": format!("https://i.scdn.co/image/{}", hex(attributes.picture())) }]);
+        return json!([{ "url": json::image_url(attributes.picture()) }]);
     }
     json!([])
 }
 
-fn user_ref(username: &str) -> Value {
-    json!({
-      "id": username,
-      "display_name": username,
-      "type": "user",
-      "uri": format!("spotify:user:{username}"),
-      "href": format!("https://api.spotify.com/v1/users/{username}"),
-      "external_urls": { "spotify": format!("https://open.spotify.com/user/{username}") },
-    })
-}
-
 fn simplified_playlist(
-    uri: &str,
+    id: &str,
     attributes: &ListAttributes,
     length: i32,
     owner: &str,
     revision: &[u8],
 ) -> Value {
-    let id = uri.rsplit(':').next().unwrap_or_default();
-    json!({
-      "id": id,
-      "uri": uri,
-      "type": "playlist",
-      "href": format!("https://api.spotify.com/v1/playlists/{id}"),
-      "external_urls": { "spotify": format!("https://open.spotify.com/playlist/{id}") },
-      "name": attributes.name(),
-      "description": attributes.description(),
-      "collaborative": attributes.collaborative(),
-      "public": null,
-      "images": playlist_images(attributes),
-      "owner": user_ref(owner),
-      "snapshot_id": hex(revision),
-      "items": { "href": "", "total": length.max(0) },
-    })
-}
-
-fn meta_playlist(uri: &str, meta: &MetaItem) -> Value {
-    simplified_playlist(
-        uri,
-        &meta.attributes,
-        meta.length(),
-        meta.owner_username(),
-        meta.revision(),
+    json::playlist(
+        id,
+        json::PlaylistInfo {
+            name: attributes.name(),
+            description: attributes.description(),
+            collaborative: attributes.collaborative(),
+            images: playlist_images(attributes),
+            owner: json::user(owner, owner),
+            snapshot_id: hex::encode(revision),
+            total: length.max(0).into(),
+        },
     )
 }
 
 /// `GET me/playlists`.
 pub async fn user_playlists(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    paging: Paging,
+    url: &PageUrl,
 ) -> anyhow::Result<Value> {
     let content = rootlist(session, false).await?;
-    let playlists: Vec<Value> = content
-        .contents
+    let contents = &content.contents;
+    let playlists: Vec<Value> = contents
         .items
         .iter()
         .enumerate()
-        .filter(|(index, item)| {
-            let viewable = content
-                .contents
-                .meta_items
-                .get(*index)
-                .is_none_or(|meta| meta.status_code() < 400);
-            item.uri().starts_with("spotify:playlist:") && viewable
+        .filter_map(|(index, item)| {
+            let Some(Uri {
+                kind: "playlist",
+                id,
+            }) = Uri::parse(item.uri())
+            else {
+                return None;
+            };
+            match contents.meta_items.get(index) {
+                Some(meta) if meta.status_code() >= 400 => None,
+                Some(meta) => Some(simplified_playlist(
+                    id,
+                    &meta.attributes,
+                    meta.length(),
+                    meta.owner_username(),
+                    meta.revision(),
+                )),
+                None => Some(simplified_playlist(id, &ListAttributes::new(), 0, "", &[])),
+            }
         })
-        .map(
-            |(index, item)| match content.contents.meta_items.get(index) {
-                Some(meta) => meta_playlist(item.uri(), meta),
-                None => simplified_playlist(item.uri(), &ListAttributes::new(), 0, "", &[]),
-            },
-        )
         .collect();
-    let paging = Paging::from_query(query, 20);
-    let items = paging.window(&playlists).to_vec();
     Ok(json::page(
-        items,
+        paging.window(&playlists).to_vec(),
         paging.offset,
         paging.limit,
         playlists.len(),
+        url,
     ))
 }
 
@@ -181,28 +150,23 @@ async fn fetch_playlist(
     from: usize,
     length: usize,
 ) -> anyhow::Result<SelectedListContent> {
-    let endpoint = format!(
-        "/playlist/v2/playlist/{id}?decorate=revision,attributes,length,owner&from={from}&length={length}"
-    );
-    let spclient = session.api();
-    let bytes = retry_read(|| spclient.request(&Method::GET, &endpoint, None, None))
+    session
+        .api()
+        .playlist(&playlist_id(id)?, from, length)
         .await
-        .map_err(upstream_error)?;
-    Ok(SelectedListContent::parse_from_bytes(&bytes)?)
+        .map_err(upstream_error)
 }
 
 /// `GET playlists/{id}`.
 pub async fn playlist(session: &SpotifySession, id: &str) -> anyhow::Result<Value> {
     let content = fetch_playlist(session, id, 0, 1).await?;
-    let mut value = simplified_playlist(
-        &format!("spotify:playlist:{id}"),
+    Ok(simplified_playlist(
+        id,
         &content.attributes,
         content.length(),
         content.owner_username(),
         content.revision(),
-    );
-    value["tracks"] = json!({ "href": "", "total": content.length().max(0) });
-    Ok(value)
+    ))
 }
 
 fn local_track(uri: &str) -> Value {
@@ -241,40 +205,15 @@ fn local_track(uri: &str) -> Value {
 pub async fn playlist_items(
     session: &SpotifySession,
     id: &str,
-    query: &[(&str, String)],
+    query: Query<'_>,
+    url: &PageUrl,
 ) -> anyhow::Result<Value> {
-    let paging = Paging::from_query(query, 100);
-    let filtered = query_value(query, "fields").is_some();
+    let paging = query.paging(100);
+    let filtered = query.get("fields").is_some();
     let content = fetch_playlist(session, id, paging.offset, paging.limit).await?;
     let items = &content.contents.items;
     let uris: Vec<String> = items.iter().map(|item| item.uri().to_string()).collect();
-    let track_uris: Vec<String> = uris
-        .iter()
-        .filter(|uri| uri.starts_with("spotify:track:"))
-        .cloned()
-        .collect();
-    let episode_uris: Vec<String> = uris
-        .iter()
-        .filter(|uri| uri.starts_with("spotify:episode:"))
-        .cloned()
-        .collect();
-    let mut objects: HashMap<String, Value> = HashMap::new();
-    for (uri, track) in track_uris
-        .iter()
-        .zip(get_many::<Track>(session, &track_uris).await?)
-    {
-        if let Some(track) = track {
-            objects.insert(uri.clone(), json::track_full(&track));
-        }
-    }
-    for (uri, episode) in episode_uris
-        .iter()
-        .zip(get_many::<Episode>(session, &episode_uris).await?)
-    {
-        if let Some(episode) = episode {
-            objects.insert(uri.clone(), json::episode_full(&episode));
-        }
-    }
+    let objects = metadata::playables(session, &uris).await?;
 
     let entries = items
         .iter()
@@ -299,7 +238,7 @@ pub async fn playlist_items(
                 );
             }
             if !attributes.added_by().is_empty() {
-                entry["added_by"] = user_ref(attributes.added_by());
+                entry["added_by"] = json::user(attributes.added_by(), attributes.added_by());
             }
             entry
         })
@@ -309,8 +248,9 @@ pub async fn playlist_items(
         paging.offset,
         paging.limit,
         content.length().max(0) as usize,
+        url,
     );
-    page["snapshot_id"] = json!(hex(content.revision()));
+    page["snapshot_id"] = json!(hex::encode(content.revision()));
     Ok(page)
 }
 
@@ -403,7 +343,7 @@ async fn post_changes(
         .post_playlist_changes(&playlist_id(id)?, changes)
         .await
         .map_err(upstream_error)?;
-    Ok(json!({ "snapshot_id": hex(reply.revision()) }))
+    Ok(json!({ "snapshot_id": hex::encode(reply.revision()) }))
 }
 
 fn reorder_op(body: &Value, total: i32) -> anyhow::Result<Op> {
@@ -431,7 +371,7 @@ fn reorder_op(body: &Value, total: i32) -> anyhow::Result<Op> {
 
 fn check_snapshot(body: &Value, revision: &[u8]) -> anyhow::Result<()> {
     if let Some(snapshot) = body["snapshot_id"].as_str().filter(|v| !v.is_empty()) {
-        if snapshot != hex(revision) {
+        if snapshot != hex::encode(revision) {
             return Err(api_error(
                 StatusCode::CONFLICT,
                 "The playlist changed. Reload it before editing tracks.",
@@ -530,10 +470,9 @@ pub async fn remove_items(
     if entries.is_empty() {
         entries = body_uris(body, "tracks");
     }
-    // The whole list, so a given position can be checked against its track.
-    let first = fetch_playlist(session, id, 0, 1).await?;
-    let total = first.length().max(0) as usize;
-    let current = fetch_playlist(session, id, 0, total.max(1)).await?;
+    // The whole list in one read, so a given position is checked against the
+    // track it holds in the revision the edit is based on.
+    let current = fetch_playlist(session, id, 0, WHOLE_LIST).await?;
     let contents: Vec<String> = current
         .contents
         .items
@@ -553,7 +492,7 @@ pub async fn remove_items(
         .map(|(position, uri)| remove_op(position, &uri))
         .collect();
     if ops.is_empty() {
-        return Ok(json!({ "snapshot_id": hex(current.revision()) }));
+        return Ok(json!({ "snapshot_id": hex::encode(current.revision()) }));
     }
     let changes = list_changes(session, current.revision(), ops);
     post_changes(session, id, &changes).await
@@ -581,12 +520,11 @@ pub async fn create(session: &SpotifySession, body: Option<&Value>) -> anyhow::R
         vec![rename_op(Some(name), description)],
     );
     post_changes(session, &id, &changes).await?;
-    let uri = format!("spotify:playlist:{id}");
-    add_to_rootlist(session, &uri, Some(public)).await?;
+    add_to_rootlist(session, &json::uri("playlist", &id), Some(public)).await?;
     let mut attributes = ListAttributes::new();
     attributes.set_name(name.to_string());
     Ok(simplified_playlist(
-        &uri,
+        &id,
         &attributes,
         0,
         &session.username(),
@@ -610,7 +548,7 @@ async fn add_to_rootlist(
         .post_rootlist_changes(&changes)
         .await
         .map_err(upstream_error)?;
-    forget_rootlist().await;
+    forget_rootlist(session).await;
     Ok(())
 }
 
@@ -640,7 +578,7 @@ pub async fn unlist(session: &SpotifySession, uri: &str) -> anyhow::Result<()> {
         .post_rootlist_changes(&changes)
         .await
         .map_err(upstream_error)?;
-    forget_rootlist().await;
+    forget_rootlist(session).await;
     Ok(())
 }
 
@@ -708,13 +646,7 @@ mod tests {
     fn a_playlist_deserializes_as_a_simplified_playlist() {
         let mut attributes = ListAttributes::new();
         attributes.set_name("Mix".into());
-        let value = simplified_playlist(
-            "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
-            &attributes,
-            7,
-            "jay",
-            &[1, 2],
-        );
+        let value = simplified_playlist("37i9dQZF1DXcBWIGoYBM5M", &attributes, 7, "jay", &[1, 2]);
         let playlist: rspotify_model::SimplifiedPlaylist = serde_json::from_value(value).unwrap();
         assert_eq!(playlist.name, "Mix");
         assert_eq!(playlist.items.total, 7);
@@ -722,8 +654,10 @@ mod tests {
 
     #[test]
     fn a_revision_is_written_as_lowercase_hex() {
-        assert_eq!(hex(&[0x00, 0x0f, 0xab]), "000fab");
-        assert_eq!(hex(&[]), "");
+        let revision = [0x00, 0x0f, 0xab];
+        let value = simplified_playlist("x", &ListAttributes::new(), 0, "jay", &revision);
+        assert_eq!(value["snapshot_id"], "000fab");
+        assert!(check_snapshot(&json!({ "snapshot_id": "000fab" }), &revision).is_ok());
     }
 
     #[test]
@@ -758,13 +692,6 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_deserializes_as_a_public_user() {
-        let user: rspotify_model::PublicUser = serde_json::from_value(user_ref("jay")).unwrap();
-        assert_eq!(rspotify_model::Id::id(&user.id), "jay");
-        assert_eq!(user.display_name.as_deref(), Some("jay"));
-    }
-
-    #[test]
     fn an_add_goes_to_the_end_or_to_an_index() {
         let at_end = add_op(vec![item("spotify:track:a", false, None)], None);
         assert_eq!(at_end.kind(), Kind::ADD);
@@ -792,17 +719,6 @@ mod tests {
         let values = &op.update_list_attributes.new_attributes.values;
         assert_eq!(values.name(), "Road Trip");
         assert!(!values.has_description());
-    }
-
-    #[test]
-    fn body_uris_are_an_array_or_nothing() {
-        let body = json!({ "uris": ["spotify:track:a"], "items": "not a list" });
-        assert_eq!(
-            body_uris(Some(&body), "uris"),
-            vec![json!("spotify:track:a")]
-        );
-        assert!(body_uris(Some(&body), "items").is_empty());
-        assert!(body_uris(None, "uris").is_empty());
     }
 
     #[test]

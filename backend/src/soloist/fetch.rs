@@ -32,13 +32,9 @@ pub async fn download(
     dest: &Path,
     limit: u64,
     known_etags: &[&str],
+    https_only: bool,
 ) -> Result<Option<Fetched>> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(900))
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(url.starts_with("https://"))
-        .build()?;
+    let client = crate::platform::http_client(Duration::from_secs(900), https_only)?;
     let mut request = client.get(url);
     if !known_etags.is_empty() {
         request = request.header(http::header::IF_NONE_MATCH, known_etags.join(", "));
@@ -186,7 +182,7 @@ pub mod tests {
     async fn a_download_is_hashed_and_keeps_the_server_dates() {
         let root = test_dir("fetch");
         let server = server(published(b"abc".to_vec())).await;
-        let fetched = download(&server.url, &root.join("a"), 10, &[])
+        let fetched = download(&server.url, &root.join("a"), 10, &[], false)
             .await
             .unwrap()
             .unwrap();
@@ -198,9 +194,15 @@ pub mod tests {
         assert_eq!(fetched.last_modified, Some(1_796_408_968));
         assert_eq!(std::fs::read(root.join("a")).unwrap(), b"abc");
 
-        let unchanged = download(&server.url, &root.join("b"), 10, &["\"v0\"", "\"v1\""])
-            .await
-            .unwrap();
+        let unchanged = download(
+            &server.url,
+            &root.join("b"),
+            10,
+            &["\"v0\"", "\"v1\""],
+            false,
+        )
+        .await
+        .unwrap();
         assert!(unchanged.is_none(), "a known ETag answers 304");
         assert!(!root.join("b").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -212,7 +214,7 @@ pub mod tests {
         let mut file = published(vec![7u8; 2000]);
         let announced = server(file.clone()).await;
         assert!(
-            download(&announced.url, &root.join("a"), 1000, &[])
+            download(&announced.url, &root.join("a"), 1000, &[], false)
                 .await
                 .is_err()
         );
@@ -220,10 +222,21 @@ pub mod tests {
 
         file.unannounced = true;
         let unannounced = server(file).await;
-        let error = download(&unannounced.url, &root.join("b"), 1000, &[])
+        let error = download(&unannounced.url, &root.join("b"), 1000, &[], false)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("larger than 1000"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_release_over_plain_http_is_refused_before_any_request() {
+        let root = test_dir("fetch-https");
+        let server = server(published(b"abc".to_vec())).await;
+        let refused = download(&server.url, &root.join("a"), 10, &[], true).await;
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(server.requests.lock().unwrap().is_empty());
+        assert!(!root.join("a").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -4,14 +4,22 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 
-/// Spotify's Apple Developer team, which signs the macOS builds.
+/// Spotify's Apple Developer team, which signs the macOS builds. A macro, so
+/// `concat!` can build the other constants from it.
 #[cfg(target_os = "macos")]
-pub const SPOTIFY_TEAM_ID: &str = "2FNC3A47ZF";
+macro_rules! spotify_team {
+    () => {
+        "2FNC3A47ZF"
+    };
+}
+
+#[cfg(target_os = "macos")]
+pub const SPOTIFY_TEAM_ID: &str = spotify_team!();
 
 /// What vouches for an installed build on this system. Spotify publishes no
 /// signature or checksum for the Linux archives, so only HTTPS covers them.
 #[cfg(target_os = "macos")]
-pub const VERIFIED_BY: &str = "apple-developer-id:2FNC3A47ZF";
+pub const VERIFIED_BY: &str = concat!("apple-developer-id:", spotify_team!());
 #[cfg(not(target_os = "macos"))]
 pub const VERIFIED_BY: &str = "https-only";
 
@@ -100,7 +108,9 @@ pub fn platform_signature(binary: &Path) -> Result<()> {
         "-R=anchor apple generic",
         " and certificate 1[field.1.2.840.113635.100.6.2.6] exists",
         " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
-        " and certificate leaf[subject.OU] = \"2FNC3A47ZF\"",
+        " and certificate leaf[subject.OU] = \"",
+        spotify_team!(),
+        "\"",
     );
     let verified = std::process::Command::new(CODESIGN)
         .args(["--verify", "--strict", "--deep", REQUIREMENT])

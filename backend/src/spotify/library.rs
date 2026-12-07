@@ -2,19 +2,17 @@
 //! The user's library from collection v2: liked songs, saved albums and shows,
 //! followed artists.
 
-use super::catalog::full_artists;
+use super::api::{PageUrl, Paging, Query, api_error, upstream_error};
 use super::collection::CollectionItem;
-use super::json;
-use super::metadata::get_many;
+use super::json::{self, Uri};
+use super::metadata::{get_many, hydrate};
 use super::playlists;
-use super::router::{Paging, api_error, query_value, retry_read, upstream_error};
 use super::session::SpotifySession;
 use chrono::{DateTime, Utc};
-use librespot_metadata::{Album, Show, Track};
+use librespot_metadata::{Album, Artist, Show, Track};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -25,7 +23,7 @@ const MAX_PAGES: usize = 200;
 
 /// The collection set that holds a uri, or `None` for a playlist or unknown kind.
 fn set_for(uri: &str) -> Option<&'static str> {
-    match uri.split(':').nth(1)? {
+    match Uri::parse(uri)?.kind {
         "track" | "album" => Some("collection"),
         "artist" => Some("artist"),
         "show" => Some("show"),
@@ -45,14 +43,13 @@ struct CachedSet {
     fetched: Instant,
 }
 
-fn cache() -> &'static Mutex<HashMap<&'static str, CachedSet>> {
-    static CACHE: OnceLock<Mutex<HashMap<&'static str, CachedSet>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+/// The collection sets read in this session, by set name.
+#[derive(Default)]
+pub struct Cache(Mutex<HashMap<&'static str, CachedSet>>);
 
 /// The set's items, newest first.
 async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<Vec<Entry>> {
-    let mut cache = cache().lock().await;
+    let mut cache = session.caches().library.0.lock().await;
     if let Some(cached) = cache.get(set) {
         if cached.fetched.elapsed() < CACHE_TTL {
             return Ok(cached.entries.clone());
@@ -61,8 +58,9 @@ async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<
     let mut entries = Vec::new();
     let mut token = String::new();
     for _ in 0..MAX_PAGES {
-        let spclient = session.api();
-        let page = retry_read(|| spclient.get_collection_page(set, &token, PAGE_SIZE))
+        let page = session
+            .api()
+            .collection_page(set, &token, PAGE_SIZE)
             .await
             .map_err(upstream_error)?;
         entries.extend(
@@ -90,8 +88,14 @@ async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<
     Ok(entries)
 }
 
-async fn apply_to_cache(set: &'static str, uris: &[String], removed: bool, now: i64) {
-    let mut cache = cache().lock().await;
+async fn apply_to_cache(
+    session: &SpotifySession,
+    set: &'static str,
+    uris: &[String],
+    removed: bool,
+    now: i64,
+) {
+    let mut cache = session.caches().library.0.lock().await;
     let Some(cached) = cache.get_mut(set) else {
         return;
     };
@@ -122,7 +126,11 @@ fn added_at(seconds: i64) -> String {
         .to_rfc3339()
 }
 
-pub async fn saved_tracks(session: &SpotifySession, paging: Paging) -> anyhow::Result<Value> {
+pub async fn saved_tracks(
+    session: &SpotifySession,
+    paging: Paging,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
     let tracks = with_prefix(entries(session, "collection").await?, "spotify:track:");
     let window = paging.window(&tracks);
     let uris: Vec<String> = window.iter().map(|entry| entry.uri.clone()).collect();
@@ -133,10 +141,20 @@ pub async fn saved_tracks(session: &SpotifySession, paging: Paging) -> anyhow::R
       Some(json!({ "added_at": added_at(entry.added_at), "track": json::track_full(track.as_deref()?) }))
     })
     .collect();
-    Ok(json::page(items, paging.offset, paging.limit, tracks.len()))
+    Ok(json::page(
+        items,
+        paging.offset,
+        paging.limit,
+        tracks.len(),
+        url,
+    ))
 }
 
-pub async fn saved_albums(session: &SpotifySession, paging: Paging) -> anyhow::Result<Value> {
+pub async fn saved_albums(
+    session: &SpotifySession,
+    paging: Paging,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
     let albums = with_prefix(entries(session, "collection").await?, "spotify:album:");
     let window = paging.window(&albums);
     let uris: Vec<String> = window.iter().map(|entry| entry.uri.clone()).collect();
@@ -162,14 +180,25 @@ pub async fn saved_albums(session: &SpotifySession, paging: Paging) -> anyhow::R
         .filter_map(|track| tracks.get(&track.to_uri()).cloned())
         .collect();
       let total = album_tracks.len();
-      let page = json::page(album_tracks, 0, total.max(1), total);
+      let tracks_url = url.for_path(&format!("/albums/{}/tracks", album.id.to_id()));
+      let page = json::page(album_tracks, 0, total.max(1), total, &tracks_url);
       Some(json!({ "added_at": added_at(entry.added_at), "album": json::album_full(&album, page) }))
     })
     .collect();
-    Ok(json::page(items, paging.offset, paging.limit, albums.len()))
+    Ok(json::page(
+        items,
+        paging.offset,
+        paging.limit,
+        albums.len(),
+        url,
+    ))
 }
 
-pub async fn saved_shows(session: &SpotifySession, paging: Paging) -> anyhow::Result<Value> {
+pub async fn saved_shows(
+    session: &SpotifySession,
+    paging: Paging,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
     let shows = entries(session, "show").await?;
     let window = paging.window(&shows);
     let uris: Vec<String> = window.iter().map(|entry| entry.uri.clone()).collect();
@@ -180,10 +209,20 @@ pub async fn saved_shows(session: &SpotifySession, paging: Paging) -> anyhow::Re
       Some(json!({ "added_at": added_at(entry.added_at), "show": json::show_simplified(show.as_deref()?) }))
     })
     .collect();
-    Ok(json::page(items, paging.offset, paging.limit, shows.len()))
+    Ok(json::page(
+        items,
+        paging.offset,
+        paging.limit,
+        shows.len(),
+        url,
+    ))
 }
 
-pub async fn saved_episodes(session: &SpotifySession, paging: Paging) -> anyhow::Result<Value> {
+pub async fn saved_episodes(
+    session: &SpotifySession,
+    paging: Paging,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
     let episodes = with_prefix(entries(session, "listenlater").await?, "spotify:episode:");
     let window = paging.window(&episodes);
     let uris: Vec<String> = window.iter().map(|entry| entry.uri.clone()).collect();
@@ -194,21 +233,23 @@ pub async fn saved_episodes(session: &SpotifySession, paging: Paging) -> anyhow:
         paging.offset,
         paging.limit,
         episodes.len(),
+        url,
     ))
 }
 
 /// Cursor paging: `after` names the last artist id of the previous page.
 pub async fn followed_artists(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    query: Query<'_>,
+    url: &PageUrl,
 ) -> anyhow::Result<Value> {
     let artists = entries(session, "artist").await?;
-    let limit = Paging::from_query(query, 20).limit;
-    let start = query_value(query, "after")
+    let limit = query.paging(20).limit;
+    let start = query
+        .get("after")
         .and_then(|after| {
-            artists
-                .iter()
-                .position(|entry| entry.uri == format!("spotify:artist:{after}"))
+            let uri = json::uri("artist", after);
+            artists.iter().position(|entry| entry.uri == uri)
         })
         .map_or(0, |index| index + 1);
     let window: Vec<String> = artists
@@ -217,29 +258,34 @@ pub async fn followed_artists(
         .take(limit)
         .map(|entry| entry.uri.clone())
         .collect();
-    let items = full_artists(session, &window).await?;
+    let items = hydrate::<Artist>(session, &window, json::artist_full).await?;
     let more = start + window.len() < artists.len();
-    let after = window.last().and_then(|uri| uri.rsplit(':').next());
+    let after = window
+        .last()
+        .and_then(|uri| Uri::parse(uri))
+        .map(|uri| uri.id);
+    let next = after.filter(|_| more).map(|after| url.with("after", after));
     Ok(json!({
       "artists": {
         "href": "",
         "items": items,
         "limit": limit,
         "total": artists.len(),
-        "next": more.then_some("internal://following"),
+        "next": next,
         "cursors": { "after": after },
       }
     }))
 }
 
-fn uris_from(query: &[(&str, String)], body: Option<&Value>) -> Vec<String> {
+fn uris_from(query: Query, body: Option<&Value>) -> Vec<String> {
     let from_body = body.and_then(|body| body["uris"].as_array()).map(|uris| {
         uris.iter()
             .filter_map(|uri| uri.as_str().map(str::to_string))
             .collect::<Vec<_>>()
     });
     from_body.unwrap_or_else(|| {
-        query_value(query, "uris")
+        query
+            .get("uris")
             .unwrap_or_default()
             .split(',')
             .filter(|uri| !uri.is_empty())
@@ -248,7 +294,7 @@ fn uris_from(query: &[(&str, String)], body: Option<&Value>) -> Vec<String> {
     })
 }
 
-pub async fn contains(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
+pub async fn contains(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
     let uris = uris_from(query, None);
     let mut found = vec![false; uris.len()];
     let mut by_set: HashMap<&'static str, Vec<usize>> = HashMap::new();
@@ -283,7 +329,7 @@ pub async fn contains(session: &SpotifySession, query: &[(&str, String)]) -> any
 /// `PUT me/library` (save) and `DELETE me/library` (remove).
 pub async fn write(
     session: &SpotifySession,
-    query: &[(&str, String)],
+    query: Query<'_>,
     body: Option<&Value>,
     removed: bool,
 ) -> anyhow::Result<Value> {
@@ -320,7 +366,7 @@ pub async fn write(
             .write_collection(set, items)
             .await
             .map_err(upstream_error)?;
-        apply_to_cache(set, &set_uris, removed, now).await;
+        apply_to_cache(session, set, &set_uris, removed, now).await;
     }
     for uri in playlist_uris {
         if removed {
@@ -332,12 +378,9 @@ pub async fn write(
     Ok(Value::Null)
 }
 
-pub async fn clear_cache() {
-    cache().lock().await.clear();
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::api::pairs;
     use super::*;
 
     #[test]
@@ -352,9 +395,12 @@ mod tests {
 
     #[test]
     fn uris_come_from_the_body_before_the_query() {
-        let query = [("uris", "spotify:track:a,spotify:track:b".to_string())];
-        assert_eq!(uris_from(&query, None).len(), 2);
+        let query = pairs(&[("uris", "spotify:track:a,spotify:track:b")]);
+        assert_eq!(uris_from(Query::new(&query), None).len(), 2);
         let body = json!({ "uris": ["spotify:album:c"] });
-        assert_eq!(uris_from(&query, Some(&body)), vec!["spotify:album:c"]);
+        assert_eq!(
+            uris_from(Query::new(&query), Some(&body)),
+            vec!["spotify:album:c"]
+        );
     }
 }

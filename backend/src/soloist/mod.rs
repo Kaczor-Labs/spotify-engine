@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 pub use store::Store;
-use store::{BuildMeta, CURRENT, PREVIOUS};
-use trial::Verdict;
+use store::{BuildMeta, CURRENT, PREVIOUS, StoreLock};
+use trial::{Trial, Verdict};
 
 pub const BASE_URL: &str = "https://soloist-builds.spotifycdn.com";
 const DAY: u64 = 86_400;
@@ -22,7 +22,7 @@ const RENEW_WINDOW_SECS: u64 = 30 * DAY;
 pub type Verify = fn(&Path) -> Result<()>;
 
 /// The archive Spotify publishes for a system, by Rust's `OS` and `ARCH` names.
-pub fn artifact(os: &str, arch: &str) -> Option<&'static str> {
+fn artifact(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
         ("macos", "aarch64") => Some("soloist_release_osx_arm64.tar.gz"),
         ("linux", "aarch64") => Some("soloist_release_arm64.tar.gz"),
@@ -32,16 +32,31 @@ pub fn artifact(os: &str, arch: &str) -> Option<&'static str> {
     }
 }
 
+/// Where a new build is downloaded from.
+pub struct ReleaseSource<'a> {
+    pub base_url: &'a str,
+    pub artifact: &'a str,
+    /// Refuse anything but HTTPS. Only tests turn it off, for a loopback server.
+    pub https_only: bool,
+}
+
+impl ReleaseSource<'static> {
+    /// Spotify's build server, for a system by Rust's `OS` and `ARCH` names.
+    pub fn for_platform(os: &str, arch: &str) -> Option<Self> {
+        Some(Self {
+            base_url: BASE_URL,
+            artifact: artifact(os, arch)?,
+            https_only: true,
+        })
+    }
+}
+
 /// Where builds are kept unless `--data-dir` says otherwise.
 pub fn default_data_dir() -> Result<PathBuf> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
     let base = if cfg!(target_os = "macos") {
-        home().map(|home| home.join("Library/Application Support"))
+        crate::platform::home().map(|home| home.join("Library/Application Support"))
     } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| home().map(|home| home.join(".local/share")))
+        crate::platform::xdg_dir("XDG_DATA_HOME", ".local/share")
     };
     Ok(base
         .context("HOME is not set; pass --data-dir")?
@@ -84,14 +99,56 @@ pub struct BuildReport {
     pub bad: bool,
 }
 
+/// The state of the current build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Ok,
+    RenewalDue,
+    Expired,
+    Missing,
+    Invalid,
+}
+
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::RenewalDue => "renewal_due",
+            Self::Expired => "expired",
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+/// What `ensure` changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    None,
+    Installed,
+    Renewed,
+    RolledBack,
+}
+
+impl Action {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Installed => "installed",
+            Self::Renewed => "renewed",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
-    /// `ok`, `renewal_due`, `expired`, `missing` or `invalid`.
-    pub status: &'static str,
+    pub status: Status,
     /// Whether `binary` is a verified build that Spotify still lets run.
     pub usable: bool,
-    /// `none`, `installed`, `renewed` or `rolled_back`.
-    pub action: &'static str,
+    pub action: Action,
     pub data_dir: PathBuf,
     pub binary: Option<PathBuf>,
     pub build: Option<BuildReport>,
@@ -107,13 +164,13 @@ impl Report {
                 "Soloist {} ({}): {}, {} days left",
                 build.version,
                 &build.sha256[..12],
-                self.status,
+                self.status.name(),
                 build.days_left
             ),
-            None => format!("Soloist: {}", self.status),
+            None => format!("Soloist: {}", self.status.name()),
         };
-        if self.action != "none" {
-            text.push_str(&format!(" [{}]", self.action));
+        if self.action != Action::None {
+            text.push_str(&format!(" [{}]", self.action.name()));
         }
         if let Some(detail) = &self.detail {
             text.push_str(&format!("\n{detail}"));
@@ -122,15 +179,15 @@ impl Report {
     }
 }
 
+/// The installed builds of one data directory, judged at `now`.
 pub struct Installer<'a> {
     pub store: &'a Store,
-    pub base_url: &'a str,
-    pub artifact: &'a str,
     pub verify: Verify,
     /// Unix seconds.
     pub now: u64,
 }
 
+#[derive(Clone)]
 struct Local {
     id: String,
     meta: BuildMeta,
@@ -160,23 +217,38 @@ fn inspect(store: &Store, pointer: &str, verify: Verify) -> Result<Option<Local>
 }
 
 impl Installer<'_> {
-    fn usable(&self, pointer: &str) -> Option<Local> {
+    fn inspect(&self, pointer: &str) -> Result<Option<Local>> {
         inspect(self.store, pointer, self.verify)
-            .ok()
-            .flatten()
-            .filter(|local| freshness(local.meta.built_at, self.now) != Freshness::Expired)
     }
 
-    fn report(&self, action: &'static str, detail: Option<String>) -> Report {
-        let trial = self.store.trial();
-        let (status, local, problem) = match inspect(self.store, CURRENT, self.verify) {
-            Err(error) => ("invalid", None, Some(format!("{error:#}"))),
-            Ok(None) => ("missing", None, None),
+    fn expired(&self, local: &Local) -> bool {
+        freshness(local.meta.built_at, self.now) == Freshness::Expired
+    }
+
+    /// The inspected build when it may run: verified and not expired.
+    fn usable<'l>(&self, inspected: &'l Result<Option<Local>>) -> Option<&'l Local> {
+        inspected
+            .as_ref()
+            .ok()?
+            .as_ref()
+            .filter(|local| !self.expired(local))
+    }
+
+    fn report(
+        &self,
+        current: Result<Option<Local>>,
+        trial: &Trial,
+        action: Action,
+        detail: Option<String>,
+    ) -> Report {
+        let (status, local, problem) = match current {
+            Err(error) => (Status::Invalid, None, Some(format!("{error:#}"))),
+            Ok(None) => (Status::Missing, None, None),
             Ok(Some(local)) => {
                 let status = match freshness(local.meta.built_at, self.now) {
-                    Freshness::Fresh => "ok",
-                    Freshness::RenewalDue => "renewal_due",
-                    Freshness::Expired => "expired",
+                    Freshness::Fresh => Status::Ok,
+                    Freshness::RenewalDue => Status::RenewalDue,
+                    Freshness::Expired => Status::Expired,
                 };
                 (status, Some(local), None)
             }
@@ -187,7 +259,7 @@ impl Installer<'_> {
         };
         Report {
             status,
-            usable: matches!(status, "ok" | "renewal_due"),
+            usable: matches!(status, Status::Ok | Status::RenewalDue),
             action,
             data_dir: self.store.root().to_path_buf(),
             binary: local.as_ref().map(|local| self.store.binary(&local.id)),
@@ -206,18 +278,30 @@ impl Installer<'_> {
         }
     }
 
-    /// Downloads, checks and activates the published build. `false` means the
+    /// Downloads, checks and activates the published build. `None` means the
     /// server has nothing newer.
-    async fn renew(&self, current: Option<&Local>, trial: &trial::Trial) -> Result<bool> {
+    async fn renew(
+        &self,
+        lock: &StoreLock<'_>,
+        source: &ReleaseSource<'_>,
+        current: Option<&Local>,
+        trial: &Trial,
+    ) -> Result<Option<Local>> {
         let staging = self.store.staging();
         let packed = staging.join("archive.tar.gz");
         let mut known = trial.bad_etags();
         known.extend(current.and_then(|local| local.meta.etag.as_deref()));
-        let url = format!("{}/{}", self.base_url, self.artifact);
-        let Some(fetched) =
-            fetch::download(&url, &packed, archive::MAX_ARCHIVE_BYTES, &known).await?
+        let url = format!("{}/{}", source.base_url, source.artifact);
+        let Some(fetched) = fetch::download(
+            &url,
+            &packed,
+            archive::MAX_ARCHIVE_BYTES,
+            &known,
+            source.https_only,
+        )
+        .await?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if trial.is_bad(&fetched.sha256) {
             bail!(
@@ -226,7 +310,7 @@ impl Installer<'_> {
             );
         }
         if current.is_some_and(|local| local.id == fetched.sha256) {
-            return Ok(false);
+            return Ok(None);
         }
         let tree = staging.join("tree");
         crate::private::private_dir(&tree)?;
@@ -253,83 +337,102 @@ impl Installer<'_> {
         let meta = BuildMeta {
             binary_sha256: verify::file_sha256(&binary)?,
             sha256: fetched.sha256,
-            artifact: self.artifact.to_string(),
+            artifact: source.artifact.to_string(),
             version: info.version,
             built_at,
             installed_at: self.now,
             etag: fetched.etag,
         };
-        self.store.install(&tree, &meta)?;
+        lock.install(&tree, &meta)?;
         if let Some(local) = current.filter(|local| !trial.is_bad(&local.id)) {
-            self.store.point(PREVIOUS, Some(&local.id))?;
+            lock.point(PREVIOUS, Some(&local.id))?;
         }
-        self.store.point(CURRENT, Some(&meta.sha256))?;
-        Ok(true)
+        lock.point(CURRENT, Some(&meta.sha256))?;
+        Ok(Some(Local {
+            id: meta.sha256.clone(),
+            meta,
+        }))
     }
 
-    /// Makes `previous` the current build when the current one cannot run.
-    fn fall_back(&self, trial: &trial::Trial) -> Result<bool> {
+    /// Makes `previous` the current build when the current one cannot run,
+    /// and returns it.
+    fn fall_back(&self, lock: &StoreLock<'_>, trial: &Trial) -> Result<Option<Local>> {
+        let previous = self.inspect(PREVIOUS);
         let Some(previous) = self
-            .usable(PREVIOUS)
+            .usable(&previous)
             .filter(|previous| !trial.is_bad(&previous.id))
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        self.store.point(CURRENT, Some(&previous.id))?;
-        self.store.point(PREVIOUS, None)?;
-        Ok(true)
+        lock.point(CURRENT, Some(&previous.id))?;
+        lock.point(PREVIOUS, None)?;
+        Ok(Some(previous.clone()))
     }
 
-    /// `soloist ensure`. With `check_only` nothing is downloaded or written.
-    /// With `launch` the host says it starts the build now, which opens the
-    /// crash watch that `exited` closes.
-    pub async fn ensure(&self, check_only: bool, launch: bool) -> Result<Report> {
-        if check_only {
-            return Ok(self.report("none", None));
-        }
-        self.store.prepare()?;
-        let _lock = self.store.lock()?;
-        self.store.clear_staging()?;
+    /// `soloist ensure --check-only`: reports and changes nothing.
+    pub fn check(&self) -> Report {
+        self.report(
+            self.inspect(CURRENT),
+            &self.store.trial(),
+            Action::None,
+            None,
+        )
+    }
+
+    /// `soloist ensure`. With `launch` the host says it starts the build now,
+    /// which opens the crash watch that `exited` closes.
+    pub async fn ensure(&self, source: &ReleaseSource<'_>, launch: bool) -> Result<Report> {
+        let lock = self.store.lock()?;
+        lock.clear_staging()?;
         let mut trial = self.store.trial();
-        let mut action = "none";
+        let mut action = Action::None;
         let mut detail = None;
-        let current = inspect(self.store, CURRENT, self.verify);
+        let mut current = self.inspect(CURRENT);
         let healthy = matches!(&current, Ok(Some(local))
             if freshness(local.meta.built_at, self.now) == Freshness::Fresh
                 && !trial.is_bad(&local.id));
         if !healthy {
             let had_build = self.store.pointer(CURRENT).is_some();
             let valid = current.as_ref().ok().and_then(Option::as_ref);
-            match self.renew(valid, &trial).await {
-                Ok(true) => action = if had_build { "renewed" } else { "installed" },
-                Ok(false) => {}
+            match self.renew(&lock, source, valid, &trial).await {
+                Ok(Some(installed)) => {
+                    action = if had_build {
+                        Action::Renewed
+                    } else {
+                        Action::Installed
+                    };
+                    current = Ok(Some(installed));
+                }
+                Ok(None) => {}
                 Err(error) => detail = Some(format!("renewal failed: {error:#}")),
             }
             let unusable = self
-                .usable(CURRENT)
+                .usable(&current)
                 .is_none_or(|local| trial.is_bad(&local.id));
-            if unusable && self.fall_back(&trial)? {
-                action = "rolled_back";
+            if unusable {
+                if let Some(previous) = self.fall_back(&lock, &trial)? {
+                    action = Action::RolledBack;
+                    current = Ok(Some(previous));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(self.store.staging());
-        let installed = self.store.prune();
+        let installed = lock.prune();
         if launch {
-            if let Some(local) = self.usable(CURRENT) {
+            if let Some(local) = self.usable(&current) {
                 trial.launch(&local.id, self.now);
             }
         }
         trial.retain(&installed);
-        self.store.save_trial(&trial)?;
-        Ok(self.report(action, detail))
+        lock.save_trial(&trial)?;
+        Ok(self.report(current, &trial, action, detail))
     }
 
     /// `soloist exited`: closes the crash watch. The second early crash of a
     /// new build (the third of a proven one) marks it bad and moves `current`
     /// back to `previous`.
     pub fn exited(&self, status: &str) -> Result<ExitReport> {
-        self.store.prepare()?;
-        let _lock = self.store.lock()?;
+        let lock = self.store.lock()?;
         let mut trial = self.store.trial();
         let launched = trial.launched_build.clone();
         let verdict = trial.exited(trial::is_crash(status), self.now);
@@ -340,49 +443,47 @@ impl Installer<'_> {
                 record.etag = etag;
             }
             if self.store.pointer(CURRENT).as_ref() == Some(bad) {
-                rolled_back = self.fall_back(&trial)?;
+                rolled_back = self.fall_back(&lock, &trial)?.is_some();
             }
         }
-        self.store.save_trial(&trial)?;
+        lock.save_trial(&trial)?;
         Ok(ExitReport {
-            verdict: verdict.name(),
+            verdict,
             rolled_back,
             current: self.store.pointer(CURRENT),
         })
+    }
+
+    /// `soloist setup-key`: hands `stdin` to `soloist setup-api-key`. The key
+    /// goes from the caller's pipe straight into Soloist; it never enters an
+    /// argument list, the environment or this process.
+    pub fn setup_key(
+        &self,
+        soloist_data_dir: Option<&Path>,
+        stdin: std::process::Stdio,
+    ) -> Result<std::process::ExitStatus> {
+        let local = self
+            .inspect(CURRENT)?
+            .context("no Soloist build is installed; run `soloist ensure` first")?;
+        if self.expired(&local) {
+            bail!("the installed Soloist build is expired; run `soloist ensure` first");
+        }
+        let mut command = std::process::Command::new(self.store.binary(&local.id));
+        command.arg("setup-api-key").stdin(stdin);
+        if let Some(dir) = soloist_data_dir {
+            command.arg("--data-dir").arg(dir);
+        }
+        command
+            .status()
+            .context("could not run soloist setup-api-key")
     }
 }
 
 #[derive(Debug, Serialize)]
 pub struct ExitReport {
-    /// `ignored`, `clean`, `proven`, `early_crash` or `bad`.
-    pub verdict: &'static str,
+    pub verdict: Verdict,
     pub rolled_back: bool,
     pub current: Option<String>,
-}
-
-/// `soloist setup-key`: hands `stdin` to `soloist setup-api-key`. The key goes
-/// from the caller's pipe straight into Soloist; it never enters an argument
-/// list, the environment or this process.
-pub fn setup_key(
-    store: &Store,
-    verify: Verify,
-    soloist_data_dir: Option<&Path>,
-    stdin: std::process::Stdio,
-    now: u64,
-) -> Result<std::process::ExitStatus> {
-    let local = inspect(store, CURRENT, verify)?
-        .context("no Soloist build is installed; run `soloist ensure` first")?;
-    if freshness(local.meta.built_at, now) == Freshness::Expired {
-        bail!("the installed Soloist build is expired; run `soloist ensure` first");
-    }
-    let mut command = std::process::Command::new(store.binary(&local.id));
-    command.arg("setup-api-key").stdin(stdin);
-    if let Some(dir) = soloist_data_dir {
-        command.arg("--data-dir").arg(dir);
-    }
-    command
-        .status()
-        .context("could not run soloist setup-api-key")
 }
 
 pub fn platform_verify() -> Verify {
@@ -427,13 +528,19 @@ mod tests {
         }
     }
 
-    fn installer<'a>(store: &'a Store, server: &'a Server, now: u64) -> Installer<'a> {
+    fn installer(store: &Store, now: u64) -> Installer<'_> {
         Installer {
             store,
-            base_url: &server.url,
-            artifact: "soloist_release_test.tar.gz",
             verify: accept,
             now,
+        }
+    }
+
+    fn source(server: &Server) -> ReleaseSource<'_> {
+        ReleaseSource {
+            base_url: &server.url,
+            artifact: "soloist_release_test.tar.gz",
+            https_only: false,
         }
     }
 
@@ -486,20 +593,22 @@ mod tests {
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
 
-        let checked = installer(&store, &server, BUILT)
-            .ensure(true, false)
-            .await
-            .unwrap();
-        assert_eq!((checked.status, checked.usable), ("missing", false));
+        let checked = installer(&store, BUILT).check();
+        assert_eq!((checked.status, checked.usable), (Status::Missing, false));
         assert!(!root.join("data").exists(), "check-only writes nothing");
 
-        let report = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let report = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         assert_eq!(
             (report.status, report.action, report.usable),
-            ("ok", "installed", true)
+            (Status::Ok, Action::Installed, true)
+        );
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            (&json["status"], &json["action"]),
+            (&"ok".into(), &"installed".into())
         );
         let build = report.build.unwrap();
         assert_eq!((build.version.as_str(), build.days_left), ("1.0", 90));
@@ -526,11 +635,11 @@ mod tests {
             "staging is cleared"
         );
 
-        let later = installer(&store, &server, BUILT + 59 * DAY)
-            .ensure(false, false)
+        let later = installer(&store, BUILT + 59 * DAY)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
-        assert_eq!((later.status, later.action), ("ok", "none"));
+        assert_eq!((later.status, later.action), (Status::Ok, Action::None));
         assert_eq!(
             server.requests.lock().unwrap().len(),
             1,
@@ -544,20 +653,20 @@ mod tests {
         let root = test_dir("renew");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
-        let old = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let old = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         let old = old.build.unwrap().sha256;
         let due = BUILT + 60 * DAY;
 
-        let unchanged = installer(&store, &server, due)
-            .ensure(false, false)
+        let unchanged = installer(&store, due)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         assert_eq!(
             (unchanged.status, unchanged.action, unchanged.usable),
-            ("renewal_due", "none", true)
+            (Status::RenewalDue, Action::None, true)
         );
         assert!(
             server.requests.lock().unwrap()[1].contains("if-none-match: \"v1\""),
@@ -565,11 +674,11 @@ mod tests {
         );
 
         *server.published.lock().unwrap() = publish("2.0", "\"v2\"");
-        let renewed = installer(&store, &server, due)
-            .ensure(false, false)
+        let renewed = installer(&store, due)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
-        assert_eq!(renewed.action, "renewed");
+        assert_eq!(renewed.action, Action::Renewed);
         assert_eq!(renewed.previous.as_deref(), Some(old.as_str()));
         let new = renewed.build.unwrap();
         assert_eq!(new.version, "2.0");
@@ -583,10 +692,10 @@ mod tests {
         let root = test_dir("reject");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
-        let mut strict = installer(&store, &server, BUILT);
+        let mut strict = installer(&store, BUILT);
         strict.verify = reject;
-        let report = strict.ensure(false, false).await.unwrap();
-        assert_eq!((report.status, report.usable), ("missing", false));
+        let report = strict.ensure(&source(&server), false).await.unwrap();
+        assert_eq!((report.status, report.usable), (Status::Missing, false));
         assert!(report.detail.unwrap().contains("not signed by Spotify"));
         assert_eq!(store.pointer(CURRENT), None);
         assert!(
@@ -605,11 +714,11 @@ mod tests {
             Entry::File("soloist", b"#!/bin/sh\n", 0o755),
             Entry::RawFile(b"../../escaped", b"x"),
         ]);
-        let report = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let report = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
-        assert_eq!(report.status, "missing");
+        assert_eq!(report.status, Status::Missing);
         assert!(
             !root.join("data/escaped").exists(),
             "nothing lands outside staging"
@@ -622,24 +731,18 @@ mod tests {
         let root = test_dir("tamper");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
-        let report = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let report = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         let binary = report.binary.unwrap();
 
-        let expired = installer(&store, &server, BUILT + 90 * DAY)
-            .ensure(true, false)
-            .await
-            .unwrap();
-        assert_eq!((expired.status, expired.usable), ("expired", false));
+        let expired = installer(&store, BUILT + 90 * DAY).check();
+        assert_eq!((expired.status, expired.usable), (Status::Expired, false));
 
         std::fs::write(&binary, b"#!/bin/sh\necho tampered\n").unwrap();
-        let tampered = installer(&store, &server, BUILT)
-            .ensure(true, false)
-            .await
-            .unwrap();
-        assert_eq!((tampered.status, tampered.usable), ("invalid", false));
+        let tampered = installer(&store, BUILT).check();
+        assert_eq!((tampered.status, tampered.usable), (Status::Invalid, false));
         assert!(
             tampered
                 .detail
@@ -654,27 +757,30 @@ mod tests {
         let root = test_dir("rollback");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
-        let old = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let old = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         let old = old.build.unwrap().sha256;
         *server.published.lock().unwrap() = publish("2.0", "\"v2\"");
         let due = BUILT + 60 * DAY;
-        let new = installer(&store, &server, due)
-            .ensure(false, true)
+        let new = installer(&store, due)
+            .ensure(&source(&server), true)
             .await
             .unwrap();
         let new = new.build.unwrap().sha256;
 
-        let first = installer(&store, &server, due + 5).exited("1").unwrap();
-        assert_eq!((first.verdict, first.rolled_back), ("early_crash", false));
-        installer(&store, &server, due + 10)
-            .ensure(false, true)
+        let first = installer(&store, due + 5).exited("1").unwrap();
+        assert_eq!(
+            (first.verdict, first.rolled_back),
+            (Verdict::EarlyCrash, false)
+        );
+        installer(&store, due + 10)
+            .ensure(&source(&server), true)
             .await
             .unwrap();
-        let second = installer(&store, &server, due + 15).exited("SEGV").unwrap();
-        assert_eq!((second.verdict, second.rolled_back), ("bad", true));
+        let second = installer(&store, due + 15).exited("SEGV").unwrap();
+        assert_eq!((second.verdict, second.rolled_back), (Verdict::Bad, true));
         assert_eq!(second.current.as_deref(), Some(old.as_str()));
         assert_eq!(store.pointer(PREVIOUS), None);
         assert!(
@@ -684,11 +790,14 @@ mod tests {
 
         // The bad build is still published: it is neither fetched nor installed again.
         let requests = server.requests.lock().unwrap().len();
-        let after = installer(&store, &server, due + 20)
-            .ensure(false, false)
+        let after = installer(&store, due + 20)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
-        assert_eq!((after.status, after.action), ("renewal_due", "none"));
+        assert_eq!(
+            (after.status, after.action),
+            (Status::RenewalDue, Action::None)
+        );
         assert_eq!(after.build.unwrap().sha256, old);
         let seen = server.requests.lock().unwrap();
         assert_eq!(seen.len(), requests + 1);
@@ -703,11 +812,8 @@ mod tests {
         );
 
         assert_eq!(
-            installer(&store, &server, due + 30)
-                .exited("1")
-                .unwrap()
-                .verdict,
-            "ignored"
+            installer(&store, due + 30).exited("1").unwrap().verdict,
+            Verdict::Ignored
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -716,10 +822,15 @@ mod tests {
     async fn the_api_key_reaches_soloist_on_stdin_and_never_in_its_arguments() {
         let root = test_dir("setup-key");
         let store = Store::at(root.join("data"));
-        assert!(setup_key(&store, accept, None, std::process::Stdio::null(), BUILT).is_err());
+        let soloist = installer(&store, BUILT);
+        assert!(
+            soloist
+                .setup_key(None, std::process::Stdio::null())
+                .is_err()
+        );
         let server = server(publish("1.0", "\"v1\"")).await;
-        let report = installer(&store, &server, BUILT)
-            .ensure(false, false)
+        let report = installer(&store, BUILT)
+            .ensure(&source(&server), false)
             .await
             .unwrap();
         let binary = report.binary.unwrap();
@@ -727,14 +838,9 @@ mod tests {
         let key = root.join("key");
         std::fs::write(&key, b"secret-api-key\n").unwrap();
         let stdin = std::fs::File::open(&key).unwrap().into();
-        let status = setup_key(
-            &store,
-            accept,
-            Some(Path::new("/soloist/data")),
-            stdin,
-            BUILT,
-        )
-        .unwrap();
+        let status = soloist
+            .setup_key(Some(Path::new("/soloist/data")), stdin)
+            .unwrap();
         assert!(status.success());
         let args = std::fs::read_to_string(format!("{}.args", binary.display())).unwrap();
         assert_eq!(args, "setup-api-key\n--data-dir\n/soloist/data\n");

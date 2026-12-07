@@ -2,12 +2,27 @@
 //! The Spotify session: a librespot session with no player, connected on first
 //! use from the cached login.
 
+use super::api::SpotifyApiError;
+use super::player::Observer;
 use super::transport::NativeApi;
+use super::{library, metadata, playlists, search};
 use crate::private::private_dir;
+use anyhow::{Result, anyhow};
+use librespot_core::{authentication::Credentials, cache::Cache, session::Session};
+use log::{info, warn};
+use reqwest::StatusCode;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 pub const DEFAULT_DEVICE_NAME: &str = "Spotify Engine";
+const CREDENTIALS: &str = "credentials.json";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
+const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
+/// The account type arrives in a packet right after the login.
+const PRODUCT_INFO_WAIT: Duration = Duration::from_secs(3);
 
 /// Where the reusable login of this device lives, and how the session names
 /// itself to Spotify.
@@ -16,15 +31,7 @@ pub struct SessionConfig {
     pub state_dir: PathBuf,
     pub device_name: String,
 }
-static CONFIG: OnceLock<SessionConfig> = OnceLock::new();
-pub fn configure(config: SessionConfig) {
-    let _ = CONFIG.set(config);
-}
-pub fn device_name() -> &'static str {
-    CONFIG
-        .get()
-        .map_or(DEFAULT_DEVICE_NAME, |config| config.device_name.as_str())
-}
+
 /// A device name Spotify accepts: 1 to 64 printable characters.
 pub fn valid_device_name(name: &str) -> Result<String> {
     let name = name.trim();
@@ -33,45 +40,43 @@ pub fn valid_device_name(name: &str) -> Result<String> {
     }
     Ok(name.to_string())
 }
-fn get_default_cache_path() -> Option<PathBuf> {
-    CONFIG.get().map(|c| c.state_dir.join("oauth"))
-}
-fn clear_cached_streaming_credentials(path: &Option<PathBuf>) {
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path.join("credentials.json"));
-        let _ = std::fs::remove_file(path.join("pending/credentials.json"));
-    }
-}
-use super::player::Observer;
-use anyhow::{Result, anyhow};
-use librespot_core::{authentication::Credentials, cache::Cache, session::Session};
-use log::{info, warn};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
-const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
-/// The account type arrives in a packet right after the login.
-const PRODUCT_INFO_WAIT: Duration = Duration::from_secs(3);
+/// What a session remembers of the account. Each session starts empty, so a
+/// new login never sees the last account's data.
+#[derive(Default)]
+pub struct Caches {
+    pub metadata: metadata::Cache,
+    pub library: library::Cache,
+    pub rootlist: playlists::RootlistCache,
+    pub search: search::Cache,
+}
 
 pub struct SpotifySession {
     session: Session,
+    http: reqwest::Client,
+    device_name: String,
     observer: tokio::sync::OnceCell<Arc<Observer>>,
+    caches: Caches,
 }
 
 impl SpotifySession {
     pub fn api(&self) -> NativeApi {
-        NativeApi::new(&self.session)
+        NativeApi::new(&self.session, &self.http)
     }
     pub fn session(&self) -> &Session {
         &self.session
+    }
+    pub fn caches(&self) -> &Caches {
+        &self.caches
     }
 
     /// The connect-state observer, registered on first use.
     pub async fn observer(&self) -> Result<Arc<Observer>> {
         self.observer
-            .get_or_try_init(|| recycle_on_failure(&self.session, Observer::start(&self.session)))
+            .get_or_try_init(|| {
+                let start = Observer::start(&self.session, self.api(), self.device_name.clone());
+                recycle_on_failure(&self.session, start)
+            })
             .await
             .cloned()
     }
@@ -134,12 +139,19 @@ pub enum Unavailable {
     Offline,
 }
 
-impl Unavailable {
-    pub fn message(self) -> &'static str {
-        match self {
-            Self::NoLogin => "Not logged in to Spotify",
-            Self::NotPremium => "Spotify Premium is required",
-            Self::Offline => "Could not connect to Spotify",
+impl From<Unavailable> for SpotifyApiError {
+    fn from(reason: Unavailable) -> Self {
+        let (status, body) = match reason {
+            Unavailable::NoLogin => (StatusCode::UNAUTHORIZED, "Not logged in to Spotify"),
+            Unavailable::NotPremium => (StatusCode::FORBIDDEN, "Spotify Premium is required"),
+            Unavailable::Offline => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Could not connect to Spotify",
+            ),
+        };
+        Self {
+            status,
+            body: body.into(),
         }
     }
 }
@@ -151,68 +163,191 @@ struct Slot {
     not_premium: bool,
 }
 
+impl Slot {
+    /// Shuts the session down and forgets how the last connect went.
+    fn end(&mut self) {
+        if let Some(current) = self.current.take() {
+            current.session.shutdown();
+        }
+        *self = Self::default();
+    }
+}
+
 enum Connected {
-    Session(SpotifySession),
+    Session(Arc<SpotifySession>),
     NoLogin,
     NotPremium,
 }
 
-fn slot() -> &'static Mutex<Slot> {
-    static SLOT: OnceLock<Mutex<Slot>> = OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(Slot::default()))
+/// The login files of this device: `oauth/credentials.json`, and
+/// `oauth/pending/` while a connect decides whether the login may stay.
+struct CredentialStore {
+    state_dir: PathBuf,
+    dir: PathBuf,
+    pending: PathBuf,
 }
 
-/// The live session, connected from the cached login when there is none yet.
-pub async fn current() -> Result<Arc<SpotifySession>, Unavailable> {
-    if !allowed() {
-        return Err(Unavailable::NoLogin);
-    }
-    let mut slot = slot().lock().await;
-    if let Some(session) = &slot.current {
-        if !session.session.is_invalid() {
-            return Ok(session.clone());
+impl CredentialStore {
+    fn new(state_dir: PathBuf) -> Self {
+        let dir = state_dir.join("oauth");
+        let pending = dir.join("pending");
+        Self {
+            state_dir,
+            dir,
+            pending,
         }
-        info!("Spotify session ended; reconnecting");
-        slot.current = None;
     }
-    if slot.not_premium {
-        return Err(Unavailable::NotPremium);
+
+    fn prepare(&self) -> Result<()> {
+        private_dir(&self.state_dir)?;
+        private_dir(&self.dir)?;
+        private_dir(&self.pending)
     }
-    if !may_connect(slot.last_failure, Instant::now()) {
-        return Err(Unavailable::Offline);
+
+    fn clear(&self) {
+        let _ = std::fs::remove_file(self.dir.join(CREDENTIALS));
+        let _ = std::fs::remove_file(self.pending.join(CREDENTIALS));
     }
-    drop_refused_login(install(&mut slot, connect(None).await))
+
+    /// librespot exits the process for a non-Premium account (`check_catalogue`),
+    /// so during a connect the login waits in `pending`. The returned guard moves
+    /// it back when the connect fails or is dropped; a crash leaves no login.
+    fn hold(&self) -> std::io::Result<OnDrop<impl FnOnce() + '_>> {
+        let missing_ok = |result: std::io::Result<()>| match result {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
+        missing_ok(std::fs::remove_file(self.pending.join(CREDENTIALS)))?;
+        missing_ok(std::fs::rename(
+            self.dir.join(CREDENTIALS),
+            self.pending.join(CREDENTIALS),
+        ))?;
+        Ok(OnDrop(Some(move || {
+            let _ = self.keep();
+        })))
+    }
+
+    fn keep(&self) -> Result<()> {
+        let file = self.dir.join(CREDENTIALS);
+        std::fs::rename(self.pending.join(CREDENTIALS), &file)?;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
 }
 
-/// Connects with the credentials of a fresh login; librespot caches reusable
-/// ones on success.
-pub async fn log_in(credentials: Credentials) -> Result<(), Unavailable> {
-    let mut slot = slot().lock().await;
-    if let Some(current) = slot.current.take() {
-        current.session.shutdown();
-    }
-    *slot = Slot::default();
-    drop_refused_login(install(&mut slot, connect(Some(credentials)).await)).map(|_| ())
+/// The one live session of this device, connected on demand.
+pub struct Sessions {
+    device_name: String,
+    credentials: CredentialStore,
+    http: reqwest::Client,
+    slot: Mutex<Slot>,
 }
 
-/// A non-Premium login is not kept, so the next launch offers the login again.
-fn drop_refused_login(
-    result: Result<Arc<SpotifySession>, Unavailable>,
-) -> Result<Arc<SpotifySession>, Unavailable> {
-    if matches!(result, Err(Unavailable::NotPremium)) {
-        clear_cached_streaming_credentials(&get_default_cache_path());
+impl Sessions {
+    pub fn new(config: SessionConfig, http: reqwest::Client) -> Self {
+        Self {
+            device_name: config.device_name,
+            credentials: CredentialStore::new(config.state_dir),
+            http,
+            slot: Mutex::new(Slot::default()),
+        }
     }
-    result
-}
 
-/// Logs out: drops the session and the cached login.
-pub async fn forget() {
-    let mut slot = slot().lock().await;
-    if let Some(current) = slot.current.take() {
-        current.session.shutdown();
+    /// The live session, connected from the cached login when there is none yet.
+    pub async fn current(&self) -> Result<Arc<SpotifySession>, Unavailable> {
+        let mut slot = self.slot.lock().await;
+        if let Some(session) = &slot.current {
+            if !session.session.is_invalid() {
+                return Ok(session.clone());
+            }
+            info!("Spotify session ended; reconnecting");
+            slot.current = None;
+        }
+        if slot.not_premium {
+            return Err(Unavailable::NotPremium);
+        }
+        if !may_connect(slot.last_failure, Instant::now()) {
+            return Err(Unavailable::Offline);
+        }
+        let connected = self.connect(None).await;
+        self.drop_refused_login(install(&mut slot, connected))
     }
-    *slot = Slot::default();
-    clear_cached_streaming_credentials(&get_default_cache_path());
+
+    /// Connects with the credentials of a fresh login; librespot caches reusable
+    /// ones on success.
+    pub async fn log_in(&self, credentials: Credentials) -> Result<(), Unavailable> {
+        let mut slot = self.slot.lock().await;
+        slot.end();
+        let connected = self.connect(Some(credentials)).await;
+        self.drop_refused_login(install(&mut slot, connected))
+            .map(|_| ())
+    }
+
+    /// Logs out: drops the session and the cached login.
+    pub async fn forget(&self) {
+        self.slot.lock().await.end();
+        self.credentials.clear();
+    }
+
+    /// A non-Premium login is not kept, so the next launch offers the login again.
+    fn drop_refused_login(
+        &self,
+        result: Result<Arc<SpotifySession>, Unavailable>,
+    ) -> Result<Arc<SpotifySession>, Unavailable> {
+        if matches!(result, Err(Unavailable::NotPremium)) {
+            self.credentials.clear();
+        }
+        result
+    }
+
+    /// Connects with `credentials`, or with the cached login when `None`.
+    async fn connect(&self, credentials: Option<Credentials>) -> Result<Connected> {
+        let store = &self.credentials;
+        store.prepare()?;
+        let cache = Cache::new(Some(&store.dir), None, None, None)?;
+        let fresh_login = credentials.is_some();
+        let Some(credentials) = credentials.or_else(|| cache.credentials()) else {
+            return Ok(Connected::NoLogin);
+        };
+        let session = Session::new(
+            librespot_core::config::SessionConfig::default(),
+            Some(Cache::new(Some(&store.pending), None, None, None)?),
+        );
+        let mut held = store.hold()?;
+        tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
+            .await
+            .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
+        if fresh_login {
+            // An unverified new login must never be promoted by a dropped connect.
+            held.disarm();
+        }
+
+        let started = Instant::now();
+        while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let account_type = session.get_user_attribute("type");
+        if !account_is_premium(account_type.as_deref()) {
+            warn!(
+                "Spotify session refused: the account is not Premium ({})",
+                account_type.as_deref().unwrap_or("unknown")
+            );
+            session.shutdown();
+            held.disarm();
+            return Ok(Connected::NotPremium);
+        }
+        store.keep()?;
+        held.disarm();
+        info!("Spotify session connected ({})", session.country());
+        Ok(Connected::Session(Arc::new(SpotifySession {
+            session,
+            http: self.http.clone(),
+            device_name: self.device_name.clone(),
+            observer: tokio::sync::OnceCell::new(),
+            caches: Caches::default(),
+        })))
+    }
 }
 
 fn install(
@@ -221,7 +356,6 @@ fn install(
 ) -> Result<Arc<SpotifySession>, Unavailable> {
     match connected {
         Ok(Connected::Session(session)) => {
-            let session = Arc::new(session);
             slot.current = Some(session.clone());
             slot.last_failure = None;
             Ok(session)
@@ -239,106 +373,8 @@ fn install(
     }
 }
 
-/// Unit tests never reach Spotify; the ignored live tests opt in.
-#[cfg(test)]
-pub(super) static ALLOW_IN_TESTS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-fn allowed() -> bool {
-    #[cfg(test)]
-    return ALLOW_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
-    true
-}
-
 fn may_connect(last_failure: Option<Instant>, now: Instant) -> bool {
     last_failure.is_none_or(|at| now.duration_since(at) >= RETRY_AFTER_FAILURE)
-}
-
-/// librespot exits the process for a non-Premium account (`check_catalogue`),
-/// so during a connect the login waits in `pending`. The returned guard moves
-/// it back when the connect fails or is dropped; a crash leaves no login.
-fn hold_login<'a>(
-    paths: Option<(&'a Path, &'a Path)>,
-) -> std::io::Result<OnDrop<impl FnOnce() + 'a>> {
-    let missing_ok = |result: std::io::Result<()>| match result {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    };
-    if let Some((path, pending)) = paths {
-        missing_ok(std::fs::remove_file(pending.join("credentials.json")))?;
-        missing_ok(std::fs::rename(
-            path.join("credentials.json"),
-            pending.join("credentials.json"),
-        ))?;
-    }
-    Ok(OnDrop(Some(move || {
-        if let Some((path, pending)) = paths {
-            let _ = keep_login(pending, path);
-        }
-    })))
-}
-
-fn keep_login(pending: &Path, path: &Path) -> Result<()> {
-    let file = path.join("credentials.json");
-    std::fs::rename(pending.join("credentials.json"), &file)?;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-/// Connects with `credentials`, or with the cached login when `None`.
-async fn connect(credentials: Option<Credentials>) -> Result<Connected> {
-    let cache_path = get_default_cache_path();
-    let pending = cache_path.as_ref().map(|path| path.join("pending"));
-    if let (Some(config), Some(path), Some(pending)) =
-        (CONFIG.get(), cache_path.as_ref(), pending.as_ref())
-    {
-        private_dir(&config.state_dir)?;
-        private_dir(path)?;
-        private_dir(pending)?;
-    }
-    let cache = Cache::new(cache_path.clone(), None, None, None)?;
-    let fresh_login = credentials.is_some();
-    let Some(credentials) = credentials.or_else(|| cache.credentials()) else {
-        return Ok(Connected::NoLogin);
-    };
-    let session = Session::new(
-        librespot_core::config::SessionConfig::default(),
-        Some(Cache::new(pending.clone(), None, None, None)?),
-    );
-    let paths = cache_path.as_deref().zip(pending.as_deref());
-    let mut held = hold_login(paths)?;
-    tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
-        .await
-        .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
-    if fresh_login {
-        // An unverified new login must never be promoted by a dropped connect.
-        held.disarm();
-    }
-
-    let started = Instant::now();
-    while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let account_type = session.get_user_attribute("type");
-    if !account_is_premium(account_type.as_deref()) {
-        warn!(
-            "Spotify session refused: the account is not Premium ({})",
-            account_type.as_deref().unwrap_or("unknown")
-        );
-        session.shutdown();
-        held.disarm();
-        return Ok(Connected::NotPremium);
-    }
-    if let Some((path, pending)) = paths {
-        keep_login(pending, path)?;
-    }
-    held.disarm();
-    info!("Spotify session connected ({})", session.country());
-    Ok(Connected::Session(SpotifySession {
-        session,
-        observer: tokio::sync::OnceCell::new(),
-    }))
 }
 
 fn account_is_premium(account_type: Option<&str>) -> bool {
@@ -411,55 +447,43 @@ mod tests {
     #[test]
     fn a_login_stays_off_disk_until_the_account_is_premium() {
         let root = crate::private::test_dir("login");
-        let (path, pending) = (root.join("oauth"), root.join("oauth/pending"));
-        let cached = |dir: &Path| Cache::new(Some(dir), None, None, None).unwrap();
+        let store = CredentialStore::new(root.clone());
+        let (path, pending) = (&store.dir, &store.pending);
+        let cached = |dir: &std::path::Path| Cache::new(Some(dir), None, None, None).unwrap();
         let login = Credentials::with_password("user", "secret");
-        cached(&path).save_credentials(&login);
-        cached(&pending).save_credentials(&Credentials::with_password("stale", "old"));
+        cached(path).save_credentials(&login);
+        cached(pending).save_credentials(&Credentials::with_password("stale", "old"));
 
-        let paths = Some((path.as_path(), pending.as_path()));
-        let mut held = hold_login(paths).unwrap();
-        assert_eq!(cached(&path).credentials(), None);
-        assert_eq!(cached(&pending).credentials(), Some(login.clone()));
+        let mut held = store.hold().unwrap();
+        assert_eq!(cached(path).credentials(), None);
+        assert_eq!(cached(pending).credentials(), Some(login.clone()));
         held.disarm();
         drop(held);
-        assert_eq!(cached(&path).credentials(), None);
+        assert_eq!(cached(path).credentials(), None);
 
-        keep_login(&pending, &path).unwrap();
-        assert_eq!(cached(&path).credentials(), Some(login.clone()));
-        let mode = std::fs::metadata(path.join("credentials.json"))
+        store.keep().unwrap();
+        assert_eq!(cached(path).credentials(), Some(login.clone()));
+        let mode = std::fs::metadata(path.join(CREDENTIALS))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
 
-        drop(hold_login(paths).unwrap());
-        assert_eq!(cached(&path).credentials(), Some(login));
+        drop(store.hold().unwrap());
+        assert_eq!(cached(path).credentials(), Some(login));
 
-        cached(&pending).save_credentials(&Credentials::with_password("stale", "old"));
-        clear_cached_streaming_credentials(&Some(path.clone()));
-        assert_eq!(cached(&path).credentials(), None);
-        assert_eq!(cached(&pending).credentials(), None);
+        cached(pending).save_credentials(&Credentials::with_password("stale", "old"));
+        store.clear();
+        assert_eq!(cached(path).credentials(), None);
+        assert_eq!(cached(pending).credentials(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_device_name_is_trimmed_and_bounded() {
         assert_eq!(valid_device_name("  Kitchen ").unwrap(), "Kitchen");
-        assert_eq!(device_name(), DEFAULT_DEVICE_NAME);
         assert!(valid_device_name(" ").is_err());
         assert!(valid_device_name(&"x".repeat(65)).is_err());
         assert!(valid_device_name("a\nb").is_err());
-    }
-
-    #[test]
-    fn every_reason_has_a_message() {
-        for reason in [
-            Unavailable::NoLogin,
-            Unavailable::NotPremium,
-            Unavailable::Offline,
-        ] {
-            assert!(!reason.message().is_empty());
-        }
     }
 }

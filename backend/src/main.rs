@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod mpris;
+mod platform;
 mod private;
 mod soloist;
 mod spotify;
@@ -125,11 +126,7 @@ fn now() -> u64 {
 }
 
 fn default_state_dir() -> Result<PathBuf> {
-    let base = std::env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")));
-    Ok(base
+    Ok(platform::xdg_dir("XDG_STATE_HOME", ".local/state")
         .context("HOME is not set; pass --state-dir")?
         .join("spotify-engine"))
 }
@@ -148,9 +145,10 @@ async fn launch(cli: Cli) -> Result<i32> {
         }
         Some(Action::Soloist(action)) => soloist_action(action).await,
         Some(Action::Session(args)) => {
-            if let Some(path) = &args.hashes_file {
-                spotify::read_hashes_file(path)?;
-            }
+            let search_hashes = match &args.hashes_file {
+                Some(path) => spotify::read_hashes_file(path)?,
+                None => Vec::new(),
+            };
             spotify::serve(spotify::Options {
                 session: spotify::SessionConfig {
                     state_dir: match args.state_dir {
@@ -159,6 +157,7 @@ async fn launch(cli: Cli) -> Result<i32> {
                     },
                     device_name: spotify::valid_device_name(&args.device_name)?,
                 },
+                search_hashes,
                 idle_timeout: Duration::from_secs(args.idle_timeout),
             })
             .await?;
@@ -184,8 +183,6 @@ async fn soloist_action(action: SoloistAction) -> Result<i32> {
             None => soloist::default_data_dir()?,
         }))
     };
-    let artifact = soloist::artifact(std::env::consts::OS, std::env::consts::ARCH)
-        .context("Spotify publishes no Soloist build for this system")?;
     match action {
         SoloistAction::Ensure {
             data_dir,
@@ -194,9 +191,17 @@ async fn soloist_action(action: SoloistAction) -> Result<i32> {
             json,
         } => {
             let store = store(data_dir)?;
-            let report = installer(&store, artifact)
-                .ensure(check_only, launch)
-                .await?;
+            let installer = installer(&store);
+            let report = if check_only {
+                installer.check()
+            } else {
+                let source = soloist::ReleaseSource::for_platform(
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                )
+                .context("Spotify publishes no Soloist build for this system")?;
+                installer.ensure(&source, launch).await?
+            };
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
@@ -208,13 +213,8 @@ async fn soloist_action(action: SoloistAction) -> Result<i32> {
             data_dir,
             soloist_data_dir,
         } => {
-            let status = soloist::setup_key(
-                &store(data_dir)?,
-                soloist::platform_verify(),
-                soloist_data_dir.as_deref(),
-                std::process::Stdio::inherit(),
-                now(),
-            )?;
+            let status = installer(&store(data_dir)?)
+                .setup_key(soloist_data_dir.as_deref(), std::process::Stdio::inherit())?;
             Ok(status.code().unwrap_or(1))
         }
         SoloistAction::Exited {
@@ -223,24 +223,22 @@ async fn soloist_action(action: SoloistAction) -> Result<i32> {
             json,
         } => {
             let store = store(data_dir)?;
-            let report = installer(&store, artifact).exited(&code)?;
+            let report = installer(&store).exited(&code)?;
             if json {
                 println!("{}", serde_json::to_string(&report)?);
             } else if report.rolled_back {
                 println!("Soloist build marked bad; rolled back to the previous build");
             } else {
-                println!("Soloist exit recorded: {}", report.verdict);
+                println!("Soloist exit recorded: {}", report.verdict.name());
             }
             Ok(0)
         }
     }
 }
 
-fn installer<'a>(store: &'a soloist::Store, artifact: &'a str) -> soloist::Installer<'a> {
+fn installer(store: &soloist::Store) -> soloist::Installer<'_> {
     soloist::Installer {
         store,
-        base_url: soloist::BASE_URL,
-        artifact,
         verify: soloist::platform_verify(),
         now: now(),
     }

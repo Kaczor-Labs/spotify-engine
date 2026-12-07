@@ -37,7 +37,8 @@ pub struct Trial {
     pub builds: BTreeMap<String, BuildRecord>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// No launch was recorded, so the exit says nothing.
     Ignored,

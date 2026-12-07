@@ -37,21 +37,43 @@ pub fn private_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A fresh sibling name for the temporary file that replaces `path`. Each call
+/// gets its own, so writers in other threads or processes never share one.
+fn temporary(path: &Path) -> std::path::PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!(".{name}.{:016x}.tmp", rand::random::<u64>()))
+}
+
 /// Replaces `path` atomically with `bytes`, readable by the owner only.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
-    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
-    let _ = fs::remove_file(&temporary);
-    let mut file = fs::OpenOptions::new()
+    let temporary = temporary(path);
+    let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .with_context(|| format!("could not write {}", temporary.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path).with_context(|| format!("could not replace {}", path.display()))
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written.with_context(|| format!("could not replace {}", path.display()))
+}
+
+/// Points the symlink `link` at `target` in one atomic rename.
+pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
+    let temporary = temporary(link);
+    let replaced =
+        std::os::unix::fs::symlink(target, &temporary).and_then(|()| fs::rename(&temporary, link));
+    if replaced.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    replaced.with_context(|| format!("could not update {}", link.display()))
 }
 
 #[cfg(test)]

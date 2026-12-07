@@ -1,24 +1,40 @@
 //! Private stdio bridge. The shell owns its lifetime; no network listener or
 //! authentication tokens are exposed to other local applications.
-use super::{SpotifyApiError, device_login::PendingLogin, router, session};
-use anyhow::{Result, bail};
+use super::api::{Query, SpotifyApiError};
+use super::session::{SessionConfig, Unavailable};
+use super::{SpotifyClient, device_login::PendingLogin, router};
+use anyhow::{Result, anyhow, bail};
+use futures::future::BoxFuture;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     sync::mpsc,
-    task::JoinSet,
+    task::{AbortHandle, JoinSet},
 };
 
 const MAX_LINE_BYTES: usize = 1_048_576;
+const MAX_JOBS: usize = 8;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+const WEB_API: &str = "https://api.spotify.com/v1";
+
+/// One request line, by its `command` field.
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+enum Command {
+    Status,
+    Token,
+    Request(WebRequest),
+    Login,
+    Logout,
+    CancelRequest { request_id: Option<u64> },
+}
 
 #[derive(Deserialize)]
-struct Request {
-    id: u64,
-    command: String,
-    #[serde(default)]
-    request_id: Option<u64>,
+struct WebRequest {
     #[serde(default)]
     method: String,
     #[serde(default)]
@@ -28,6 +44,21 @@ struct Request {
     #[serde(default)]
     body: Value,
 }
+
+/// The id and command of a line. A line that is no request answers as id 0;
+/// a request with a command this bridge does not know keeps its id.
+fn parse(line: Option<&[u8]>) -> Result<(u64, Command), (u64, &'static str)> {
+    let request: Value = line
+        .and_then(|line| serde_json::from_slice(line).ok())
+        .ok_or((0, "Invalid native request"))?;
+    let id = request["id"]
+        .as_u64()
+        .ok_or((0, "Invalid native request"))?;
+    let command =
+        Command::deserialize(request).map_err(|_| (id, "Unknown native session command"))?;
+    Ok((id, command))
+}
+
 fn response(id: u64, status: u16, data: Value, error: &str) -> Value {
     json!({"type":"response","id":id,"status":status,"data":data,"error":error})
 }
@@ -38,25 +69,29 @@ fn failure(id: u64, error: &anyhow::Error) -> Value {
         .map_or(503, |refusal| refusal.status.as_u16());
     response(id, status, Value::Null, &error.to_string())
 }
+
+/// The route path and query of a request: a path under the Web API, or a
+/// full Web API address such as a page's `next`.
 fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String)>)> {
-    let url = url::Url::parse(&format!(
-        "https://api.spotify.com/v1{}",
-        if path.starts_with('/') { path } else { "" }
-    ))?;
-    let url = if path.starts_with("https://") {
-        url::Url::parse(path)?
+    let url = if path.starts_with('/') {
+        url::Url::parse(&format!("{WEB_API}{path}"))
     } else {
-        url
-    };
-    if url.scheme() != "https"
-        || url.host_str() != Some("api.spotify.com")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port().is_some()
-        || !url.path().starts_with("/v1/")
-    {
-        bail!("Invalid Spotify request path");
+        url::Url::parse(path)
     }
+    .map_err(|_| anyhow!("Invalid Spotify request path"))?;
+    let route = url
+        .path()
+        .strip_prefix("/v1")
+        .filter(|route| route.starts_with('/'));
+    let Some(route) = route.filter(|_| {
+        url.scheme() == "https"
+            && url.host_str() == Some("api.spotify.com")
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port().is_none()
+    }) else {
+        bail!("Invalid Spotify request path");
+    };
     let mut args: Vec<(String, String)> = url
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
@@ -77,111 +112,108 @@ fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String
             args.push((k.clone(), value));
         }
     }
-    Ok((url.path().trim_start_matches("/v1").into(), args))
+    Ok((route.to_string(), args))
 }
-async fn handle(request: &Request) -> Result<Value> {
-    match request.command.as_str() {
-        "status" => match session::current().await {
-            Ok(_) => Ok(json!({"logged_in":true})),
-            Err(session::Unavailable::NoLogin) => Ok(json!({"logged_in":false})),
-            Err(reason) => Err(router::unavailable_error(reason)),
-        },
-        "token" => {
-            let session = session::current()
-                .await
-                .map_err(router::unavailable_error)?;
-            let token = session.session().login5().auth_token().await?;
-            Ok(json!({"token":token.access_token}))
-        }
-        "request" => {
-            let method = http::Method::from_bytes(request.method.as_bytes())?;
-            let (path, query) = route_input(&request.path, &request.query)?;
-            let query: Vec<(&str, String)> =
-                query.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-            let mut result = router::route(
-                &method,
-                &path,
-                &query,
-                (!request.body.is_null()).then_some(&request.body),
-            )
-            .await?;
-            resolve_pages(&mut result, &path, &query);
-            Ok(result)
-        }
-        _ => bail!("Unknown native session command"),
+
+async fn status(client: Arc<SpotifyClient>) -> Result<Value> {
+    match client.sessions.current().await {
+        Ok(_) => Ok(json!({"logged_in":true})),
+        Err(Unavailable::NoLogin) => Ok(json!({"logged_in":false})),
+        Err(reason) => Err(SpotifyApiError::from(reason).into()),
     }
 }
-// Adapters use internal page markers. Convert these to the same safe URL shape
-// understood by the existing QML pagination layer, preserving filters and type.
-fn resolve_pages(value: &mut Value, path: &str, query: &[(&str, String)]) {
-    match value {
-        Value::Object(object) => {
-            if let Some(next) = object
-                .get("next")
-                .and_then(Value::as_str)
-                .filter(|v| v.starts_with("internal://"))
-            {
-                let marker = url::Url::parse(next).expect("internal pagination marker");
-                let mut next = url::Url::parse(&format!("https://api.spotify.com/v1{path}"))
-                    .expect("validated path");
-                let offsets: Vec<_> = marker
-                    .query_pairs()
-                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
-                    .collect();
-                {
-                    let mut params = next.query_pairs_mut();
-                    for (key, val) in query {
-                        if *key != "offset" && *key != "after" {
-                            params.append_pair(key, val);
-                        }
-                    }
-                    for (key, val) in offsets {
-                        params.append_pair(&key, &val);
-                    }
-                    if marker.host_str() == Some("following") {
-                        if let Some(after) = object.get("cursors").and_then(|v| v["after"].as_str())
-                        {
-                            params.append_pair("after", after);
-                        }
-                    }
-                }
-                object.insert("next".into(), Value::String(next.into()));
-            }
-            for (key, child) in object.iter_mut() {
-                let child_path = if key == "tracks"
-                    && path.starts_with("/albums/")
-                    && !path.ends_with("/tracks")
-                {
-                    format!("{path}/tracks")
-                } else if key == "episodes"
-                    && path.starts_with("/shows/")
-                    && !path.ends_with("/episodes")
-                {
-                    format!("{path}/episodes")
-                } else {
-                    path.into()
-                };
-                resolve_pages(child, &child_path, query);
-            }
+
+async fn token(client: Arc<SpotifyClient>) -> Result<Value> {
+    let session = client
+        .sessions
+        .current()
+        .await
+        .map_err(SpotifyApiError::from)?;
+    let token = session.session().login5().auth_token().await?;
+    Ok(json!({"token":token.access_token}))
+}
+
+async fn web_request(client: Arc<SpotifyClient>, request: WebRequest) -> Result<Value> {
+    let method = http::Method::from_bytes(request.method.as_bytes())?;
+    let (path, query) = route_input(&request.path, &request.query)?;
+    let body = (!request.body.is_null()).then_some(&request.body);
+    router::route(&client, &method, &path, Query::new(&query), body).await
+}
+
+async fn log_in(client: Arc<SpotifyClient>, tx: mpsc::Sender<Value>, id: u64) -> Result<Value> {
+    let pending = PendingLogin::start().await?;
+    tx.send(json!({"type":"pairing","id":id,"url":pending.url(),"code":pending.code()}))
+        .await?;
+    let credentials = pending.finish().await?;
+    client
+        .sessions
+        .log_in(credentials)
+        .await
+        .map_err(SpotifyApiError::from)?;
+    Ok(json!({"logged_in":true}))
+}
+
+fn timed(
+    job: impl Future<Output = Result<Value>> + Send + 'static,
+) -> BoxFuture<'static, Result<Value>> {
+    Box::pin(async move {
+        tokio::time::timeout(REQUEST_TIMEOUT, job)
+            .await
+            .unwrap_or_else(|_| Err(anyhow!("Spotify request timed out")))
+    })
+}
+
+/// The requests in flight, by id.
+#[derive(Default)]
+struct InFlight {
+    jobs: JoinSet<()>,
+    handles: HashMap<u64, AbortHandle>,
+}
+
+impl InFlight {
+    /// Starts `job` as request `id`, unless that id still runs or too many do.
+    fn start(
+        &mut self,
+        id: u64,
+        job: impl Future<Output = ()> + Send + 'static,
+    ) -> Result<(), (u16, &'static str)> {
+        self.handles.retain(|_, handle| !handle.is_finished());
+        if self.handles.contains_key(&id) {
+            return Err((409, "A request with this id is still running"));
         }
-        Value::Array(items) => {
-            for item in items {
-                resolve_pages(item, path, query);
-            }
+        if self.jobs.len() >= MAX_JOBS {
+            return Err((503, "Spotify is busy. Try again."));
         }
-        _ => {}
+        self.handles.insert(id, self.jobs.spawn(job));
+        Ok(())
+    }
+
+    fn cancel(&mut self, id: u64) {
+        if let Some(handle) = self.handles.remove(&id) {
+            handle.abort();
+        }
+    }
+
+    async fn abort_all(&mut self) {
+        self.handles.clear();
+        self.jobs.abort_all();
+        while self.jobs.join_next().await.is_some() {}
     }
 }
+
 /// How the bridge runs for one host.
 pub struct Options {
-    pub session: session::SessionConfig,
+    pub session: SessionConfig,
+    /// `searchDesktop` hashes tried before the built-in ones.
+    pub search_hashes: Vec<String>,
     /// Exit after this long with no request in flight; zero never exits.
     pub idle_timeout: Duration,
 }
 
 pub async fn serve(options: Options) -> Result<()> {
-    session::configure(options.session);
+    let client = SpotifyClient::new(options.session, &options.search_hashes)?;
     serve_io(
+        Arc::new(client),
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         options.idle_timeout,
@@ -231,7 +263,12 @@ impl LineReader {
     }
 }
 
-async fn serve_io<R, W>(input: R, mut output: W, idle_timeout: Duration) -> Result<()>
+async fn serve_io<R, W>(
+    client: Arc<SpotifyClient>,
+    input: R,
+    mut output: W,
+    idle_timeout: Duration,
+) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -248,19 +285,18 @@ where
     });
     let mut input = input;
     let mut reader = LineReader::default();
-    let mut jobs = JoinSet::new();
-    let mut aborts = std::collections::HashMap::<u64, tokio::task::AbortHandle>::new();
+    let mut in_flight = InFlight::default();
     let idle = |from: tokio::time::Instant| from + idle_timeout;
     let mut idle_at = idle(tokio::time::Instant::now());
     loop {
         let line = tokio::select! {
             line = reader.next(&mut input) => line?,
-            _ = jobs.join_next(), if !jobs.is_empty() => {
+            _ = in_flight.jobs.join_next(), if !in_flight.jobs.is_empty() => {
                 idle_at = idle(tokio::time::Instant::now());
                 continue;
             }
             // A host that forgot to close stdin must not keep the session alive.
-            _ = tokio::time::sleep_until(idle_at), if !idle_timeout.is_zero() && jobs.is_empty() => {
+            _ = tokio::time::sleep_until(idle_at), if !idle_timeout.is_zero() && in_flight.jobs.is_empty() => {
                 log::info!("no request for {}s; exiting", idle_timeout.as_secs());
                 break;
             }
@@ -269,75 +305,49 @@ where
         let Some(line) = line else {
             break;
         };
-        let request: Request = match line.as_deref().map(serde_json::from_slice) {
-            Some(Ok(request)) => request,
-            _ => {
-                tx.send(response(0, 400, Value::Null, "Invalid native request"))
-                    .await?;
+        let (id, command) = match parse(line.as_deref()) {
+            Ok(request) => request,
+            Err((id, error)) => {
+                tx.send(response(id, 400, Value::Null, error)).await?;
                 continue;
             }
         };
-        aborts.retain(|_, handle| !handle.is_finished());
-        if request.command == "cancel_request" {
-            if let Some(handle) = request.request_id.and_then(|id| aborts.remove(&id)) {
-                handle.abort();
+        let job = match command {
+            Command::CancelRequest { request_id } => {
+                if let Some(request_id) = request_id {
+                    in_flight.cancel(request_id);
+                }
+                tx.send(response(id, 200, Value::Null, "")).await?;
+                continue;
             }
-            tx.send(response(request.id, 200, Value::Null, "")).await?;
-            continue;
-        }
-        if request.command == "cancel" || request.command == "logout" {
-            jobs.abort_all();
-            while jobs.join_next().await.is_some() {}
-            if request.command == "logout" {
-                session::forget().await;
+            Command::Logout => {
+                in_flight.abort_all().await;
+                client.sessions.forget().await;
+                tx.send(response(id, 200, json!({"logged_in":false}), ""))
+                    .await?;
+                break;
             }
-            tx.send(response(request.id, 200, json!({"logged_in":false}), ""))
-                .await?;
-            break; // Also discards every account-specific cache.
-        }
-        if request.command == "login" {
-            jobs.abort_all();
-            while jobs.join_next().await.is_some() {}
-            super::library::clear_cache().await;
-            super::search::clear_cache().await;
-            super::playlists::forget_rootlist().await;
-            super::metadata::clear_cache();
-        }
-        if jobs.len() >= 8 {
-            tx.send(response(
-                request.id,
-                503,
-                Value::Null,
-                "Spotify is busy. Try again.",
-            ))
-            .await?;
-            continue;
-        }
-        let tx = tx.clone();
-        let id = request.id;
-        let abort = jobs.spawn(async move {
-            let result = if request.command == "login" {
-                async {
-                    let pending = PendingLogin::start().await?;
-                    tx.send(json!({"type":"pairing","id":request.id,"url":pending.url(),"code":pending.code()})).await?;
-                    let credentials = pending.finish().await?;
-                    session::log_in(credentials).await.map_err(router::unavailable_error)?;
-                    Ok(json!({"logged_in":true}))
-                }.await
-            } else {
-                tokio::time::timeout(Duration::from_secs(40), handle(&request)).await
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Spotify request timed out")))
+            Command::Login => {
+                in_flight.abort_all().await;
+                Box::pin(log_in(client.clone(), tx.clone(), id))
+            }
+            Command::Status => timed(status(client.clone())),
+            Command::Token => timed(token(client.clone())),
+            Command::Request(request) => timed(web_request(client.clone(), request)),
+        };
+        let reply = tx.clone();
+        let started = in_flight.start(id, async move {
+            let message = match job.await {
+                Ok(data) => response(id, 200, data, ""),
+                Err(error) => failure(id, &error),
             };
-            let message = match result {
-                Ok(data) => response(request.id,200,data,""),
-                Err(error) => failure(request.id, &error),
-            };
-            let _ = tx.send(message).await;
+            let _ = reply.send(message).await;
         });
-        aborts.insert(id, abort);
+        if let Err((status, error)) = started {
+            tx.send(response(id, status, Value::Null, error)).await?;
+        }
     }
-    jobs.abort_all();
-    while jobs.join_next().await.is_some() {}
+    in_flight.abort_all().await;
     drop(tx);
     writer.await??;
     Ok(())
@@ -349,7 +359,14 @@ mod tests {
     fn bridge(idle_timeout: u64) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
         let (host, engine) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(engine);
+        // No test here reaches a session, so this directory is never created.
+        let config = SessionConfig {
+            state_dir: std::env::temp_dir().join("spotify-engine-bridge-unused"),
+            device_name: "Test".into(),
+        };
+        let client = Arc::new(SpotifyClient::for_tests(config));
         let served = tokio::spawn(serve_io(
+            client,
             BufReader::new(read),
             write,
             Duration::from_secs(idle_timeout),
@@ -442,8 +459,8 @@ mod tests {
     }
     #[test]
     fn a_refused_login_keeps_its_status() {
-        use session::Unavailable::{NoLogin, NotPremium, Offline};
-        let reply = |reason| failure(7, &router::unavailable_error(reason));
+        use Unavailable::{NoLogin, NotPremium, Offline};
+        let reply = |reason| failure(7, &SpotifyApiError::from(reason).into());
         assert_eq!(
             reply(NotPremium),
             json!({"type":"response","id":7,"status":403,"data":null,
@@ -466,28 +483,37 @@ mod tests {
         assert!(route_input("https://evil.test/v1/me", &Value::Null).is_err());
     }
     #[test]
-    fn next_page_keeps_filters_and_following_cursor() {
-        let mut page = json!({"next":"internal://page?offset=30"});
-        resolve_pages(
-            &mut page,
-            "/search",
-            &[
-                ("q", "a & b".into()),
-                ("type", "track".into()),
-                ("offset", "0".into()),
-            ],
-        );
-        let (path, args) = route_input(page["next"].as_str().unwrap(), &Value::Null).unwrap();
+    fn a_next_page_address_comes_back_as_the_same_request_further_on() {
+        use super::super::api::{PageUrl, pairs};
+        let query = pairs(&[("q", "a & b"), ("type", "track"), ("offset", "0")]);
+        let next = PageUrl::new("/search", Query::new(&query)).with("offset", "30");
+        let (path, args) = route_input(&next, &Value::Null).unwrap();
         assert_eq!(path, "/search");
-        assert!(args.contains(&("offset".into(), "30".into())));
-        assert!(args.contains(&("q".into(), "a & b".into())));
-        let mut page = json!({"artists":{"next":"internal://following","cursors":{"after":"abc"}}});
-        resolve_pages(&mut page, "/me/following", &[]);
-        assert!(
-            page["artists"]["next"]
-                .as_str()
-                .unwrap()
-                .ends_with("?after=abc")
+        assert_eq!(
+            args,
+            pairs(&[("q", "a & b"), ("type", "track"), ("offset", "30")])
         );
+        let query = pairs(&[("type", "artist"), ("after", "a1")]);
+        let next = PageUrl::new("/me/following", Query::new(&query)).with("after", "abc");
+        let (path, args) = route_input(&next, &Value::Null).unwrap();
+        assert_eq!(path, "/me/following");
+        assert_eq!(args, pairs(&[("type", "artist"), ("after", "abc")]));
+    }
+
+    #[tokio::test]
+    async fn a_running_request_id_is_not_taken_twice() {
+        let mut in_flight = InFlight::default();
+        assert!(in_flight.start(1, std::future::pending()).is_ok());
+        assert_eq!(in_flight.start(1, async {}).unwrap_err().0, 409);
+        for id in 2..=MAX_JOBS as u64 {
+            assert!(in_flight.start(id, std::future::pending()).is_ok());
+        }
+        assert_eq!(in_flight.start(99, async {}).unwrap_err().0, 503);
+        in_flight.abort_all().await;
+        assert!(
+            in_flight.start(1, async {}).is_ok(),
+            "an aborted id is free"
+        );
+        in_flight.abort_all().await;
     }
 }

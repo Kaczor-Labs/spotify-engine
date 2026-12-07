@@ -10,11 +10,11 @@
 //!   lock
 //! ```
 use super::trial::Trial;
-use crate::private::{private_dir, write_private};
+use crate::platform::read_bounded_utf8;
+use crate::private::{private_dir, replace_symlink, write_private};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -49,16 +49,6 @@ pub fn is_build_id(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn read_bounded(path: &Path) -> Option<String> {
-    let mut text = String::new();
-    fs::File::open(path)
-        .ok()?
-        .take(MAX_STATE_BYTES)
-        .read_to_string(&mut text)
-        .ok()?;
-    Some(text)
-}
-
 impl Store {
     pub fn at(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
@@ -70,27 +60,15 @@ impl Store {
 
     /// Creates the private layout. Staging is left alone: another caller may
     /// hold the lock and be downloading into it.
-    pub fn prepare(&self) -> Result<()> {
+    fn prepare(&self) -> Result<()> {
         private_dir(&self.root)?;
         private_dir(&self.root.join("builds"))
     }
 
-    /// Empties the staging directory. Call only while holding [`Store::lock`].
-    pub fn clear_staging(&self) -> Result<()> {
-        let staging = self.staging();
-        match fs::remove_dir_all(&staging) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not clear {}", staging.display()));
-            }
-        }
-        private_dir(&staging)
-    }
-
-    /// Serialises writers; the lock is released when the file is dropped.
-    pub fn lock(&self) -> Result<fs::File> {
+    /// Creates the private layout and waits until no other writer holds the
+    /// data directory. Only the returned guard can change it.
+    pub fn lock(&self) -> Result<StoreLock<'_>> {
+        self.prepare()?;
         let file = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -102,7 +80,10 @@ impl Store {
             return Err(std::io::Error::last_os_error())
                 .context("could not lock the data directory");
         }
-        Ok(file)
+        Ok(StoreLock {
+            store: self,
+            _file: file,
+        })
     }
 
     pub fn staging(&self) -> PathBuf {
@@ -125,9 +106,59 @@ impl Store {
         is_build_id(id).then(|| id.to_string())
     }
 
+    pub fn meta(&self, id: &str) -> Option<BuildMeta> {
+        let text = read_bounded_utf8(&self.build_dir(id).join(META), MAX_STATE_BYTES).ok()?;
+        let meta: BuildMeta = serde_json::from_str(&text).ok()?;
+        (meta.sha256 == id).then_some(meta)
+    }
+
+    /// The crash record, or a fresh one when there is none. A record that
+    /// cannot be read is reported and replaced by the next save.
+    pub fn trial(&self) -> Trial {
+        let path = self.root.join(TRIAL);
+        let text = match read_bounded_utf8(&path, MAX_STATE_BYTES) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Trial::default(),
+            Err(error) => {
+                log::warn!(
+                    "could not read {}: {error}; starting a new one",
+                    path.display()
+                );
+                return Trial::default();
+            }
+        };
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            log::warn!("{} is corrupt: {error}; starting a new one", path.display());
+            Trial::default()
+        })
+    }
+}
+
+/// The data directory while this process is its only writer. The lock is
+/// released when the guard is dropped.
+pub struct StoreLock<'a> {
+    store: &'a Store,
+    _file: fs::File,
+}
+
+impl StoreLock<'_> {
+    /// Empties the staging directory.
+    pub fn clear_staging(&self) -> Result<()> {
+        let staging = self.store.staging();
+        match fs::remove_dir_all(&staging) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not clear {}", staging.display()));
+            }
+        }
+        private_dir(&staging)
+    }
+
     /// Moves `name` to another build in one atomic rename, or removes it.
     pub fn point(&self, name: &str, id: Option<&str>) -> Result<()> {
-        let link = self.root.join(name);
+        let link = self.store.root.join(name);
         let Some(id) = id else {
             return match fs::remove_file(&link) {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -136,17 +167,7 @@ impl Store {
                 _ => Ok(()),
             };
         };
-        let temporary = self.root.join(format!(".{name}.{}", std::process::id()));
-        let _ = fs::remove_file(&temporary);
-        std::os::unix::fs::symlink(Path::new("builds").join(id), &temporary)
-            .and_then(|()| fs::rename(&temporary, &link))
-            .with_context(|| format!("could not update {}", link.display()))
-    }
-
-    pub fn meta(&self, id: &str) -> Option<BuildMeta> {
-        let text = read_bounded(&self.build_dir(id).join(META))?;
-        let meta: BuildMeta = serde_json::from_str(&text).ok()?;
-        (meta.sha256 == id).then_some(meta)
+        replace_symlink(&Path::new("builds").join(id), &link)
     }
 
     /// Moves the verified staging tree to `builds/<sha256>`. A directory that
@@ -154,7 +175,7 @@ impl Store {
     /// that still runs from it keeps its own files.
     pub fn install(&self, tree: &Path, meta: &BuildMeta) -> Result<()> {
         write_private(&tree.join(META), &serde_json::to_vec_pretty(meta)?)?;
-        let dest = self.build_dir(&meta.sha256);
+        let dest = self.store.build_dir(&meta.sha256);
         if fs::symlink_metadata(&dest).is_ok() {
             fs::remove_dir_all(&dest)
                 .with_context(|| format!("could not replace {}", dest.display()))?;
@@ -162,23 +183,20 @@ impl Store {
         fs::rename(tree, &dest).with_context(|| format!("could not install {}", dest.display()))
     }
 
-    pub fn trial(&self) -> Trial {
-        read_bounded(&self.root.join(TRIAL))
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
-    }
-
     pub fn save_trial(&self, trial: &Trial) -> Result<()> {
-        write_private(&self.root.join(TRIAL), &serde_json::to_vec_pretty(trial)?)
+        write_private(
+            &self.store.root.join(TRIAL),
+            &serde_json::to_vec_pretty(trial)?,
+        )
     }
 
     /// Builds on disk that neither pointer names are removed.
     pub fn prune(&self) -> Vec<String> {
         let keep: Vec<String> = [CURRENT, PREVIOUS]
             .iter()
-            .filter_map(|name| self.pointer(name))
+            .filter_map(|name| self.store.pointer(name))
             .collect();
-        if let Ok(entries) = fs::read_dir(self.root.join("builds")) {
+        if let Ok(entries) = fs::read_dir(self.store.root.join("builds")) {
             for entry in entries.flatten() {
                 if !keep.iter().any(|id| entry.file_name() == id.as_str()) {
                     let _ = fs::remove_dir_all(entry.path());
@@ -200,7 +218,6 @@ mod tests {
     #[test]
     fn preparing_never_clears_staging_that_a_lock_holder_uses() {
         let store = Store::at(test_dir("store-race"));
-        store.prepare().unwrap();
         let _held = store.lock().unwrap();
         private_dir(&store.staging()).unwrap();
         let download = store.staging().join("download");
@@ -213,17 +230,17 @@ mod tests {
     fn a_pointer_moves_atomically_and_only_names_builds() {
         let root = test_dir("store");
         let store = Store::at(&root);
-        store.prepare().unwrap();
+        let lock = store.lock().unwrap();
         assert_eq!(store.pointer(CURRENT), None);
-        store.point(CURRENT, Some(A)).unwrap();
-        store.point(CURRENT, Some(B)).unwrap();
+        lock.point(CURRENT, Some(A)).unwrap();
+        lock.point(CURRENT, Some(B)).unwrap();
         assert_eq!(store.pointer(CURRENT).as_deref(), Some(B));
         assert_eq!(
             fs::read_link(root.join(CURRENT)).unwrap(),
             Path::new("builds").join(B)
         );
-        store.point(CURRENT, None).unwrap();
-        store.point(CURRENT, None).unwrap();
+        lock.point(CURRENT, None).unwrap();
+        lock.point(CURRENT, None).unwrap();
         assert_eq!(store.pointer(CURRENT), None);
 
         std::os::unix::fs::symlink("/usr/bin", root.join(PREVIOUS)).unwrap();
@@ -239,12 +256,12 @@ mod tests {
     fn pruning_keeps_only_the_pointed_builds() {
         let root = test_dir("store-prune");
         let store = Store::at(&root);
-        store.prepare().unwrap();
+        let lock = store.lock().unwrap();
         for id in [A, B, "stale"] {
             fs::create_dir(store.build_dir(id)).unwrap();
         }
-        store.point(CURRENT, Some(A)).unwrap();
-        assert_eq!(store.prune(), vec![A.to_string()]);
+        lock.point(CURRENT, Some(A)).unwrap();
+        assert_eq!(lock.prune(), vec![A.to_string()]);
         assert!(store.build_dir(A).exists());
         assert!(!store.build_dir(B).exists());
         assert!(!store.build_dir("stale").exists());

@@ -1,9 +1,10 @@
 //! Repository-owned Spotify session, device login and native request bridge.
+mod api;
 mod bridge;
 mod catalog;
 mod collection;
 mod device_login;
-mod json;
+pub(crate) mod json;
 mod library;
 mod metadata;
 mod player;
@@ -17,22 +18,32 @@ pub use bridge::{Options, serve};
 pub use search::read_hashes_file;
 pub use session::{DEFAULT_DEVICE_NAME, SessionConfig, valid_device_name};
 
-#[derive(Debug)]
-pub struct SpotifyApiError {
-    pub status: reqwest::StatusCode,
-    pub body: String,
+/// The account side of the bridge: its sessions and the search hashes they
+/// share.
+pub struct SpotifyClient {
+    sessions: session::Sessions,
+    search_hashes: search::SearchHashes,
 }
-impl std::fmt::Display for SpotifyApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.status, self.body)
+
+impl SpotifyClient {
+    pub fn new(config: SessionConfig, override_hashes: &[String]) -> anyhow::Result<Self> {
+        Ok(Self {
+            sessions: session::Sessions::new(config, transport::client()?),
+            search_hashes: search::SearchHashes::new(override_hashes),
+        })
     }
-}
-impl std::error::Error for SpotifyApiError {}
-#[cfg(test)]
-fn is_forbidden_error(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<SpotifyApiError>()
-        .is_some_and(|e| e.status == reqwest::StatusCode::FORBIDDEN)
+
+    /// A client for tests that never reach Spotify. Building an HTTP client
+    /// loads the system CA store, so the test binary builds one and shares it.
+    #[cfg(test)]
+    fn for_tests(config: SessionConfig) -> Self {
+        static HTTP: std::sync::LazyLock<reqwest::Client> =
+            std::sync::LazyLock::new(|| transport::client().expect("the HTTP client builds"));
+        Self {
+            sessions: session::Sessions::new(config, HTTP.clone()),
+            search_hashes: search::SearchHashes::new(&[]),
+        }
+    }
 }
 
 /// Attribution retained in every distributed executable.
