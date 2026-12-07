@@ -112,6 +112,13 @@ async fn recycle_on_failure<T>(
     started
 }
 
+/// Ends a session for good. The dealer's reconnect loop holds the session, so
+/// it is closed too or both stay alive.
+pub async fn retire(session: &Session) {
+    session.shutdown();
+    session.dealer().close().await;
+}
+
 /// Runs its action when dropped unless disarmed, so a cancelled future still
 /// cleans up. `exit(1)` skips it.
 struct OnDrop<F: FnOnce()>(Option<F>);
@@ -165,9 +172,9 @@ struct Slot {
 
 impl Slot {
     /// Shuts the session down and forgets how the last connect went.
-    fn end(&mut self) {
+    async fn end(&mut self) {
         if let Some(current) = self.current.take() {
-            current.session.shutdown();
+            retire(&current.session).await;
         }
         *self = Self::default();
     }
@@ -261,7 +268,7 @@ impl Sessions {
                 return Ok(session.clone());
             }
             info!("Spotify session ended; reconnecting");
-            slot.current = None;
+            slot.end().await;
         }
         if slot.not_premium {
             return Err(Unavailable::NotPremium);
@@ -277,7 +284,7 @@ impl Sessions {
     /// ones on success.
     pub async fn log_in(&self, credentials: Credentials) -> Result<(), Unavailable> {
         let mut slot = self.slot.lock().await;
-        slot.end();
+        slot.end().await;
         let connected = self.connect(Some(credentials)).await;
         self.drop_refused_login(install(&mut slot, connected))
             .map(|_| ())
@@ -285,7 +292,7 @@ impl Sessions {
 
     /// Logs out: drops the session and the cached login.
     pub async fn forget(&self) {
-        self.slot.lock().await.end();
+        self.slot.lock().await.end().await;
         self.credentials.clear();
     }
 
@@ -328,14 +335,15 @@ impl Sessions {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let account_type = session.get_user_attribute("type");
-        if !account_is_premium(account_type.as_deref()) {
+        let refused = account_check(account_type.as_deref()).inspect_err(|_| session.shutdown())?;
+        if let Some(refused) = refused {
             warn!(
                 "Spotify session refused: the account is not Premium ({})",
                 account_type.as_deref().unwrap_or("unknown")
             );
             session.shutdown();
             held.disarm();
-            return Ok(Connected::NotPremium);
+            return Ok(refused);
         }
         store.keep()?;
         held.disarm();
@@ -377,8 +385,17 @@ fn may_connect(last_failure: Option<Instant>, now: Instant) -> bool {
     last_failure.is_none_or(|at| now.duration_since(at) >= RETRY_AFTER_FAILURE)
 }
 
-fn account_is_premium(account_type: Option<&str>) -> bool {
-    account_type == Some("premium")
+/// `Ok(None)` lets a Premium account through. No account type within
+/// `PRODUCT_INFO_WAIT` is a failed connect, so the login stays.
+fn account_check(account_type: Option<&str>) -> Result<Option<Connected>> {
+    match account_type {
+        Some("premium") => Ok(None),
+        Some(_) => Ok(Some(Connected::NotPremium)),
+        None => Err(anyhow!(
+            "Spotify sent no account type within {}s",
+            PRODUCT_INFO_WAIT.as_secs()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -395,10 +412,42 @@ mod tests {
 
     #[test]
     fn only_a_premium_account_gets_a_session() {
-        assert!(account_is_premium(Some("premium")));
-        assert!(!account_is_premium(Some("free")));
-        assert!(!account_is_premium(Some("open")));
-        assert!(!account_is_premium(None));
+        assert!(matches!(account_check(Some("premium")), Ok(None)));
+        assert!(matches!(
+            account_check(Some("free")),
+            Ok(Some(Connected::NotPremium))
+        ));
+        assert!(matches!(
+            account_check(Some("open")),
+            Ok(Some(Connected::NotPremium))
+        ));
+    }
+
+    #[test]
+    fn a_late_account_type_keeps_the_login() {
+        let root = crate::private::test_dir("product-info");
+        let sessions = Sessions::new(
+            SessionConfig {
+                state_dir: root.clone(),
+                device_name: DEFAULT_DEVICE_NAME.into(),
+            },
+            reqwest::Client::new(),
+        );
+        let store = &sessions.credentials;
+        store.prepare().unwrap();
+        let login = Credentials::with_password("user", "secret");
+        Cache::new(Some(&store.dir), None, None, None)
+            .unwrap()
+            .save_credentials(&login);
+
+        let mut slot = Slot::default();
+        let connected = account_check(None).map(|refused| refused.unwrap_or(Connected::NoLogin));
+        let result = sessions.drop_refused_login(install(&mut slot, connected));
+        assert_eq!(result.err(), Some(Unavailable::Offline));
+        assert!(!slot.not_premium);
+        let cache = Cache::new(Some(&store.dir), None, None, None).unwrap();
+        assert_eq!(cache.credentials(), Some(login));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

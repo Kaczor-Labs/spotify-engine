@@ -5,11 +5,11 @@
 use super::api::{Query, api_error, upstream_error};
 use super::json::Uri;
 use super::metadata;
-use super::session::SpotifySession;
+use super::session::{SpotifySession, retire};
 use super::transport::NativeApi;
 use crate::platform::PlaybackClock;
 use anyhow::anyhow;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use librespot_core::dealer::protocol::{Message, TransferOptions};
 use librespot_core::session::Session;
 use librespot_core::spclient::TransferRequest;
@@ -21,7 +21,7 @@ use librespot_protocol::devices::DeviceType;
 use protobuf::{EnumOrUnknown, MessageField};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const CONNECTION_ID_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,7 +47,7 @@ impl Observer {
                         .cloned()
                         .unwrap_or_default())
                 })?;
-        let mut updates = session.dealer().listen_for(
+        let updates = session.dealer().listen_for(
             "hm://connect-state/v1/cluster",
             Message::from_raw::<ClusterUpdate>,
         )?;
@@ -61,44 +61,24 @@ impl Observer {
             cluster: Mutex::new(register(&api, session, &device_name).await?),
         });
 
+        let api = Arc::new(api);
+        let register_again = {
+            let session = session.clone();
+            move |id: String| {
+                let (api, session, device_name) =
+                    (api.clone(), session.clone(), device_name.clone());
+                async move {
+                    session.set_connection_id(&id);
+                    register(&api, &session, &device_name).await
+                }
+            }
+        };
         let weak = Arc::downgrade(&observer);
         let session = session.clone();
         tokio::spawn(async move {
-            loop {
-                let cluster = tokio::select! {
-                  id = connection_ids.next() => match id {
-                    Some(Ok(id)) => {
-                      session.set_connection_id(&id);
-                      match register(&api, &session, &device_name).await {
-                        Ok(cluster) => Some(cluster),
-                        Err(e) => {
-                          log::warn!("connect-state observer failed to register again: {e:#}");
-                          None
-                        }
-                      }
-                    }
-                    Some(Err(error)) => {
-                      log::warn!("connect-state observer got a bad connection id: {error}");
-                      None
-                    }
-                    None => break,
-                  },
-                  update = updates.next() => match update {
-                    Some(Ok(mut update)) => update.cluster.take(),
-                    Some(Err(error)) => {
-                      log::warn!("connect-state observer got a bad cluster update: {error}");
-                      None
-                    }
-                    None => break,
-                  },
-                };
-                let Some(observer) = weak.upgrade() else {
-                    break;
-                };
-                if let Some(cluster) = cluster {
-                    *observer.cluster.lock().unwrap_or_else(|e| e.into_inner()) = cluster;
-                }
-            }
+            follow(connection_ids, updates, register_again, weak).await;
+            log::info!("connect-state observer stopped; retiring the session");
+            retire(&session).await;
         });
         Ok(observer)
     }
@@ -119,6 +99,53 @@ impl Observer {
             let state = cluster.player_state.mut_or_insert_default();
             state.is_playing = true;
             state.is_paused = !playing;
+        }
+    }
+}
+
+/// Keeps the observer's cluster current. Returns when the dealer stops, the
+/// observer is dropped or a register after a reconnect fails, as each leaves
+/// the cluster stale for good.
+async fn follow<R, F>(
+    mut connection_ids: impl Stream<Item = Result<String, librespot_core::Error>> + Unpin,
+    mut updates: impl Stream<Item = Result<ClusterUpdate, librespot_core::Error>> + Unpin,
+    mut register_again: R,
+    observer: Weak<Observer>,
+) where
+    R: FnMut(String) -> F,
+    F: Future<Output = anyhow::Result<Cluster>>,
+{
+    loop {
+        let cluster = tokio::select! {
+          biased;
+          id = connection_ids.next() => match id {
+            Some(Ok(id)) => match register_again(id).await {
+              Ok(cluster) => Some(cluster),
+              Err(e) => {
+                log::warn!("connect-state observer failed to register again: {e:#}");
+                return;
+              }
+            },
+            Some(Err(error)) => {
+              log::warn!("connect-state observer got a bad connection id: {error}");
+              None
+            }
+            None => return,
+          },
+          update = updates.next() => match update {
+            Some(Ok(mut update)) => update.cluster.take(),
+            Some(Err(error)) => {
+              log::warn!("connect-state observer got a bad cluster update: {error}");
+              None
+            }
+            None => return,
+          },
+        };
+        let Some(observer) = observer.upgrade() else {
+            return;
+        };
+        if let Some(cluster) = cluster {
+            *observer.cluster.lock().unwrap_or_else(|e| e.into_inner()) = cluster;
         }
     }
 }
@@ -876,5 +903,44 @@ mod tests {
         assert!(!is_playing_on(&cluster, "phone"), "a paused transfer");
         observer.assume_active("phone", Some(true));
         assert!(is_playing_on(&observer.cluster(), "phone"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_observer_stops_when_the_dealer_ends_or_a_register_fails() {
+        use futures::channel::mpsc::unbounded;
+        let observer = Arc::new(Observer {
+            cluster: Mutex::default(),
+        });
+        let cluster = |id: &str| Cluster {
+            active_device_id: id.into(),
+            ..Default::default()
+        };
+
+        let (ids, id_stream) = unbounded();
+        let (updates, update_stream) = unbounded::<Result<ClusterUpdate, _>>();
+        ids.unbounded_send(Ok("a".to_string())).unwrap();
+        drop((ids, updates));
+        let registered = |id: String| std::future::ready(Ok(cluster(&id)));
+        follow(
+            id_stream,
+            update_stream,
+            registered,
+            Arc::downgrade(&observer),
+        )
+        .await;
+        assert_eq!(observer.cluster().active_device_id, "a");
+
+        let (ids, id_stream) = unbounded();
+        let (_updates, update_stream) = unbounded::<Result<ClusterUpdate, _>>();
+        ids.unbounded_send(Ok("b".to_string())).unwrap();
+        let refused = |_| std::future::ready(Err(anyhow!("register failed")));
+        let following = follow(id_stream, update_stream, refused, Arc::downgrade(&observer));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(60), following)
+                .await
+                .is_ok(),
+            "a failed register must retire the session"
+        );
+        drop(ids);
     }
 }

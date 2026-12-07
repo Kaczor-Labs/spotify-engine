@@ -310,9 +310,10 @@ pub fn playlist(id: &str, info: PlaylistInfo) -> Value {
 }
 
 /// A Web API page. `next` is set while items remain, as callers loop on it.
+/// It follows the window, not `items`, which may skip items Spotify lost.
 pub fn page(items: Vec<Value>, offset: usize, limit: usize, total: usize, url: &PageUrl) -> Value {
-    let end = offset.saturating_add(items.len());
-    let next = (end < total && !items.is_empty()).then(|| url.with("offset", &end.to_string()));
+    let end = offset.saturating_add(limit);
+    let next = (end < total).then(|| url.with("offset", &end.to_string()));
     json!({
       "href": "",
       "items": items,
@@ -338,8 +339,18 @@ mod tests {
         );
         let last = page(vec![json!(3)], 2, 2, 3, &url);
         assert!(last["next"].is_null());
-        let empty = page(vec![], 4, 2, 9, &url);
-        assert!(empty["next"].is_null(), "an empty page must end the loop");
+        let missed = page(vec![json!(1)], 0, 2, 5, &url);
+        assert_eq!(
+            missed["next"], "https://api.spotify.com/v1/me/tracks?offset=2",
+            "a lost item must not repeat on the next page"
+        );
+        let all_missed = page(vec![], 2, 2, 5, &url);
+        assert_eq!(
+            all_missed["next"], "https://api.spotify.com/v1/me/tracks?offset=4",
+            "a window of lost items must not end the loop"
+        );
+        assert!(page(vec![], 4, 2, 5, &url)["next"].is_null());
+        assert!(page(vec![], usize::MAX, 2, 5, &url)["next"].is_null());
     }
 
     #[test]
