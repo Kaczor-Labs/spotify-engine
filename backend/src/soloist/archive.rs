@@ -160,9 +160,10 @@ pub mod tests {
     fn regular_files_are_unpacked_with_private_modes() {
         let (root, result) = unpack(
             &[
+                Entry::Directory("./"),
                 Entry::File("soloist", b"binary", 0o555),
                 Entry::Directory("docs"),
-                Entry::File("docs/CHANGELOG.md", b"notes", 0o644),
+                Entry::RawFile(b"./docs/CHANGELOG.md", b"notes"),
             ],
             1024,
         );
@@ -245,17 +246,5 @@ pub mod tests {
         let root = test_dir("archive-broken");
         assert!(extract(&b"not a gzip stream"[..], &root, 1024).is_err());
         fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn entry_paths_are_made_relative_to_the_destination() {
-        assert_eq!(
-            inside(Path::new("./docs/a.txt")).unwrap(),
-            Some(PathBuf::from("docs/a.txt"))
-        );
-        assert_eq!(inside(Path::new("./")).unwrap(), None);
-        assert!(inside(Path::new("../a")).is_err());
-        assert!(inside(Path::new("/a")).is_err());
-        assert!(inside(Path::new("a/../../b")).is_err());
     }
 }

@@ -2,9 +2,10 @@
 //! Answers Web API requests from the internal API, in the Web API's JSON shape,
 //! so the handlers above the request funnel do not change.
 
-use super::SpotifyApiError;
-use super::session::{self, SpotifySession};
-use super::{catalog, library, player, playlists, search};
+use super::api::{PageUrl, Query, SpotifyApiError, api_error};
+use super::search::SearchHashes;
+use super::session::SpotifySession;
+use super::{SpotifyClient, catalog, json, library, player, playlists, search};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -123,41 +124,12 @@ impl Route {
     }
 }
 
-/// `offset` and `limit` from the query, with the Web API's defaults.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Paging {
-    pub offset: usize,
-    pub limit: usize,
-}
-
-impl Paging {
-    pub fn from_query(query: &[(&str, String)], default_limit: usize) -> Self {
-        let number = |key| query_value(query, key).and_then(|value| value.parse().ok());
-        Self {
-            offset: number("offset").unwrap_or(0),
-            limit: number("limit").unwrap_or(default_limit).max(1),
-        }
-    }
-
-    pub fn window<'a, T>(&self, items: &'a [T]) -> &'a [T] {
-        let start = self.offset.min(items.len());
-        let end = start.saturating_add(self.limit).min(items.len());
-        &items[start..end]
-    }
-}
-
-pub fn query_value<'a>(query: &'a [(&str, String)], key: &str) -> Option<&'a str> {
-    query
-        .iter()
-        .find(|(name, _)| *name == key)
-        .map(|(_, value)| value.as_str())
-}
-
 /// Answers a Web API path from the internal API. An unknown path is a 501.
 pub async fn route(
+    client: &SpotifyClient,
     method: &Method,
     path: &str,
-    query: &[(&str, String)],
+    query: Query<'_>,
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
     let Some(route) = Route::parse(method, path) else {
@@ -166,65 +138,71 @@ pub async fn route(
             format!("No Spotify route for {method} {path}"),
         ));
     };
-    let session = session::current().await.map_err(unavailable_error)?;
+    let session = client
+        .sessions
+        .current()
+        .await
+        .map_err(SpotifyApiError::from)?;
     log::debug!("Spotify internal route: {method} {path}");
-    Box::pin(run(&session, route, query, body)).await
-}
-
-pub(super) fn unavailable_error(reason: session::Unavailable) -> anyhow::Error {
-    let status = match reason {
-        session::Unavailable::NoLogin => StatusCode::UNAUTHORIZED,
-        session::Unavailable::NotPremium => StatusCode::FORBIDDEN,
-        session::Unavailable::Offline => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    api_error(status, reason.message())
+    let url = PageUrl::new(path, query);
+    Box::pin(run(
+        &session,
+        &client.search_hashes,
+        route,
+        query,
+        body,
+        &url,
+    ))
+    .await
 }
 
 async fn run(
     session: &SpotifySession,
+    hashes: &SearchHashes,
     route: Route,
-    query: &[(&str, String)],
+    query: Query<'_>,
     body: Option<&Value>,
+    url: &PageUrl,
 ) -> anyhow::Result<Value> {
-    let paging = |default_limit| Paging::from_query(query, default_limit);
-    let value = |key| query_value(query, key);
+    let paging = |default_limit| query.paging(default_limit);
+    let ids = || query.get("ids").unwrap_or_default();
     match route {
         Route::Me => me(session).await,
         Route::Track(id) => catalog::track(session, &id).await,
-        Route::Tracks => catalog::tracks_by_ids(session, value("ids").unwrap_or_default()).await,
-        Route::Album(id) => catalog::album(session, &id).await,
-        Route::AlbumTracks(id) => catalog::album_tracks(session, &id, paging(20)).await,
+        Route::Tracks => catalog::tracks_by_ids(session, ids()).await,
+        Route::Album(id) => catalog::album(session, &id, url).await,
+        Route::AlbumTracks(id) => catalog::album_tracks(session, &id, paging(20), url).await,
         Route::Artist(id) => catalog::artist(session, &id).await,
-        Route::Artists => catalog::artists_by_ids(session, value("ids").unwrap_or_default()).await,
+        Route::Artists => catalog::artists_by_ids(session, ids()).await,
         Route::ArtistTopTracks(id) => {
-            catalog::artist_top_tracks(session, &id, value("market")).await
+            catalog::artist_top_tracks(session, &id, query.get("market")).await
         }
         Route::RelatedArtists(id) => catalog::related_artists(session, &id).await,
-        Route::ArtistAlbums(id) => catalog::artist_albums(session, &id, paging(20)).await,
-        Route::Show(id) => catalog::show(session, &id).await,
+        Route::ArtistAlbums(id) => catalog::artist_albums(session, &id, paging(20), url).await,
+        Route::Show(id) => catalog::show(session, &id, url).await,
         Route::Episode(id) => catalog::episode(session, &id).await,
-        Route::ShowEpisodes(id) => catalog::show_episodes(session, &id, paging(20)).await,
+        Route::ShowEpisodes(id) => catalog::show_episodes(session, &id, paging(20), url).await,
         Route::Recommendations => catalog::recommendations(session, query).await,
         Route::TopTracks | Route::TopArtists | Route::RecentlyPlayed => Err(api_error(
             StatusCode::NOT_IMPLEMENTED,
             "Spotify account listening history is unavailable through native sign-in",
         )),
-        Route::SavedTracks => library::saved_tracks(session, paging(20)).await,
-        Route::SavedAlbums => library::saved_albums(session, paging(20)).await,
-        Route::SavedShows => library::saved_shows(session, paging(20)).await,
-        Route::SavedEpisodes => library::saved_episodes(session, paging(20)).await,
-        Route::FollowedArtists => library::followed_artists(session, query).await,
+        Route::SavedTracks => library::saved_tracks(session, paging(20), url).await,
+        Route::SavedAlbums => library::saved_albums(session, paging(20), url).await,
+        Route::SavedShows => library::saved_shows(session, paging(20), url).await,
+        Route::SavedEpisodes => library::saved_episodes(session, paging(20), url).await,
+        Route::FollowedArtists => library::followed_artists(session, query, url).await,
         Route::LibraryContains => library::contains(session, query).await,
         Route::LibrarySave => library::write(session, query, body, false).await,
         Route::LibraryRemove => library::write(session, query, body, true).await,
-        Route::UserPlaylists => playlists::user_playlists(session, query).await,
+        Route::UserPlaylists => playlists::user_playlists(session, paging(20), url).await,
         Route::CreatePlaylist => playlists::create(session, body).await,
         Route::Playlist(id) => playlists::playlist(session, &id).await,
-        Route::PlaylistItems(id) => playlists::playlist_items(session, &id, query).await,
+        Route::PlaylistItems(id) => playlists::playlist_items(session, &id, query, url).await,
         Route::AddPlaylistItems(id) => playlists::add_items(session, &id, body).await,
         Route::RemovePlaylistItems(id) => playlists::remove_items(session, &id, body).await,
         Route::ReorderPlaylistItems(id) => playlists::reorder_items(session, &id, body).await,
-        Route::Search => search::search(session, query).await,
+        Route::Search => search::search(session, hashes, query, url).await,
         Route::PlaybackState => player::playback_state(session).await,
         Route::Devices => player::devices(session).await,
         Route::Queue => player::queue(session).await,
@@ -240,83 +218,28 @@ async fn run(
         Route::AddToQueue => player::add_to_queue(session, query).await,
     }
 }
-pub(crate) fn api_error(status: StatusCode, body: impl Into<String>) -> anyhow::Error {
-    SpotifyApiError {
-        status,
-        body: body.into(),
-    }
-    .into()
-}
-
-/// Runs an idempotent read again after a 5xx answer, twice at most.
-pub(crate) async fn retry_read<T, F, Fut>(mut read: F) -> Result<T, librespot_core::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, librespot_core::Error>>,
-{
-    let mut attempt = 0;
-    loop {
-        match read().await {
-            Err(error) if attempt < 2 && is_server_error(&error) => {
-                attempt += 1;
-                log::debug!("Spotify read failed ({error}); retry {attempt}");
-                tokio::time::sleep(std::time::Duration::from_millis(400 * attempt)).await;
-            }
-            result => return result,
-        }
-    }
-}
-
-fn is_server_error(error: &librespot_core::Error) -> bool {
-    let text = error.to_string();
-    ["500 ", "502 ", "503 ", "504 "]
-        .iter()
-        .any(|code| text.contains(code))
-}
-
-pub(crate) fn upstream_error(error: librespot_core::Error) -> anyhow::Error {
-    use librespot_core::error::ErrorKind;
-    let status = match error.kind {
-        ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-        ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
-        ErrorKind::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
-        ErrorKind::InvalidArgument | ErrorKind::FailedPrecondition => StatusCode::BAD_REQUEST,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    api_error(status, error.to_string())
-}
 
 async fn me(session: &SpotifySession) -> anyhow::Result<Value> {
     let username = session.username();
     let profile = session
         .api()
-        .get_user_profile(&username, Some(0), Some(0))
+        .user_profile(&username)
         .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .unwrap_or(Value::Null);
     Ok(user_json(&username, &session.country(), &profile))
 }
 
 fn user_json(username: &str, country: &str, profile: &Value) -> Value {
-    let display_name = profile["name"].as_str().unwrap_or(username);
-    let images = profile["image_url"]
-        .as_str()
-        .map(|url| json!([{ "url": url, "height": null, "width": null }]))
-        .unwrap_or_else(|| json!([]));
-    json!({
-      "id": username,
-      "display_name": display_name,
-      "country": country,
-      "product": "premium",
-      "type": "user",
-      "uri": format!("spotify:user:{username}"),
-      "href": format!("https://api.spotify.com/v1/users/{username}"),
-      "external_urls": { "spotify": format!("https://open.spotify.com/user/{username}") },
-      "followers": { "href": null, "total": profile["followers_count"].as_u64().unwrap_or(0) },
-      "images": images,
-    })
+    let mut user = json::user(username, profile["name"].as_str().unwrap_or(username));
+    user["country"] = json!(country);
+    user["product"] = json!("premium");
+    user["followers"] =
+        json!({ "href": null, "total": profile["followers_count"].as_u64().unwrap_or(0) });
+    user["images"] = profile["image_url"].as_str().map_or_else(
+        || json!([]),
+        |url| json!([{ "url": url, "height": null, "width": null }]),
+    );
+    user
 }
 
 #[cfg(test)]
@@ -331,46 +254,40 @@ mod tests {
         assert_eq!(Route::parse(&Method::GET, "me/unknown"), None);
     }
 
-    #[test]
-    fn each_missing_session_reason_has_its_own_status() {
-        let status = |reason| {
-            unavailable_error(reason)
-                .downcast::<SpotifyApiError>()
-                .unwrap()
-                .status
+    fn client(label: &str) -> (SpotifyClient, std::path::PathBuf) {
+        let state_dir = crate::private::test_dir(label);
+        let config = super::super::SessionConfig {
+            state_dir: state_dir.clone(),
+            device_name: "Test".into(),
         };
-        assert_eq!(
-            status(session::Unavailable::NoLogin),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            status(session::Unavailable::NotPremium),
-            StatusCode::FORBIDDEN
-        );
-        assert_eq!(
-            status(session::Unavailable::Offline),
-            StatusCode::SERVICE_UNAVAILABLE
-        );
+        (SpotifyClient::for_tests(config), state_dir)
+    }
+
+    async fn status(label: &str, path: &str) -> StatusCode {
+        let (client, state_dir) = client(label);
+        let error = route(&client, &Method::GET, path, Query::default(), None)
+            .await
+            .unwrap_err()
+            .downcast::<SpotifyApiError>()
+            .unwrap();
+        std::fs::remove_dir_all(state_dir).unwrap();
+        error.status
     }
 
     #[tokio::test]
     async fn an_unknown_path_is_not_implemented() {
-        let error = route(&Method::GET, "browse/new-releases", &[], None)
-            .await
-            .unwrap_err()
-            .downcast::<SpotifyApiError>()
-            .unwrap();
-        assert_eq!(error.status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            status("route-unknown", "/browse/new-releases").await,
+            StatusCode::NOT_IMPLEMENTED
+        );
     }
 
     #[tokio::test]
     async fn a_known_path_without_a_login_is_unauthorized() {
-        let error = route(&Method::GET, "me", &[], None)
-            .await
-            .unwrap_err()
-            .downcast::<SpotifyApiError>()
-            .unwrap();
-        assert_eq!(error.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status("route-no-login", "/me").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     #[test]
@@ -389,29 +306,6 @@ mod tests {
             Some(Route::Artist("abc".into()))
         );
         assert_eq!(Route::parse(&Method::GET, "artists"), Some(Route::Artists));
-    }
-
-    #[test]
-    fn paging_reads_the_query_and_clamps_the_window() {
-        let query = [("offset", "2".to_string()), ("limit", "5".to_string())];
-        let paging = Paging::from_query(&query, 20);
-        assert_eq!(
-            paging,
-            Paging {
-                offset: 2,
-                limit: 5
-            }
-        );
-        assert_eq!(paging.window(&[1, 2, 3, 4]), &[3, 4]);
-        assert!(
-            Paging {
-                offset: 9,
-                limit: 5
-            }
-            .window(&[1, 2])
-            .is_empty()
-        );
-        assert_eq!(Paging::from_query(&[], 50).limit, 50);
     }
 
     #[test]

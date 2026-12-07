@@ -1,13 +1,16 @@
 //! Soloist WebSocket events as MPRIS2 state, and MPRIS2 calls as Soloist
-//! commands. No I/O happens here.
+//! commands. No I/O happens here, and the caller passes in the time.
+use crate::platform::PlaybackClock;
+use crate::spotify::json::{Uri, cover_size};
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Property, Time, TrackId};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 
 /// A position jump larger than this is a seek, not clock drift.
-const SEEK_TOLERANCE_MS: i64 = 1_000;
+const SEEK_TOLERANCE_MS: u64 = 1_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Status {
+enum Status {
     #[default]
     Idle,
     Playing,
@@ -16,7 +19,7 @@ pub enum Status {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum Repeat {
+enum Repeat {
     #[default]
     Off,
     Context,
@@ -24,39 +27,25 @@ pub enum Repeat {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Item {
-    pub uri: String,
-    pub title: String,
-    pub artists: Vec<String>,
-    pub album: String,
-    pub art_url: String,
-    pub duration_ms: i64,
-}
-
-/// A position that was true at `timestamp_ms` and advances with `speed`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Anchor {
-    pub position_ms: i64,
-    pub timestamp_ms: i64,
-    pub speed: f64,
-}
-
-impl Anchor {
-    fn at(&self, now_ms: i64) -> i64 {
-        self.position_ms + ((now_ms - self.timestamp_ms).max(0) as f64 * self.speed) as i64
-    }
+struct Item {
+    uri: String,
+    title: String,
+    artists: Vec<String>,
+    album: String,
+    art_url: String,
+    duration_ms: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Player {
-    pub logged_in: bool,
-    pub status: Status,
-    pub item: Option<Item>,
-    pub anchor: Anchor,
+    logged_in: bool,
+    status: Status,
+    item: Option<Item>,
+    clock: PlaybackClock,
     /// 0 to 100.
-    pub volume: u8,
-    pub shuffle: bool,
-    pub repeat: Repeat,
+    volume: u8,
+    shuffle: bool,
+    repeat: Repeat,
 }
 
 /// What MPRIS clients must hear after one event.
@@ -80,10 +69,9 @@ fn cover(entity: &Value) -> String {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    ["xlarge", "large", "default", "small"]
+    covers
         .iter()
-        .find_map(|size| covers.iter().find(|cover| cover["size"] == *size))
-        .or(covers.first())
+        .min_by_key(|cover| Reverse(cover["size"].as_str().and_then(cover_size)))
         .and_then(|cover| cover["url"].as_str())
         .filter(|url| url.starts_with("https://"))
         .unwrap_or_default()
@@ -121,8 +109,8 @@ fn status(value: &Value) -> Status {
     }
 }
 
-fn anchor(value: &Value) -> Option<Anchor> {
-    Some(Anchor {
+fn anchor(value: &Value) -> Option<PlaybackClock> {
+    Some(PlaybackClock {
         position_ms: value["position_ms"].as_f64()? as i64,
         timestamp_ms: value["timestamp_ms"].as_f64()? as i64,
         speed: value["speed"].as_f64().unwrap_or(0.0).clamp(0.0, 8.0),
@@ -134,12 +122,8 @@ fn volume(value: &Value) -> Option<u8> {
 }
 
 impl Player {
-    /// Applies one Soloist event now. Unknown events change nothing.
-    pub fn apply(&mut self, event: &Value) -> Update {
-        self.apply_at(event, chrono::Utc::now().timestamp_millis())
-    }
-
-    /// Applies one Soloist event that arrived at `now_ms`.
+    /// Applies one Soloist event that arrived at `now_ms`. Unknown events
+    /// change nothing.
     pub fn apply_at(&mut self, event: &Value, now_ms: i64) -> Update {
         let before = self.clone();
         let mut update = Update::default();
@@ -166,12 +150,12 @@ impl Player {
                 // Soloist may sync the position later; until then it must not run on
                 // while paused, nor stand still once playing again.
                 let speed = match self.status {
-                    Status::Playing if self.anchor.speed == 0.0 => Some(1.0),
+                    Status::Playing if self.clock.speed == 0.0 => Some(1.0),
                     Status::Playing => None,
                     _ => Some(0.0),
                 };
                 if let Some(speed) = speed {
-                    self.anchor = Anchor {
+                    self.clock = PlaybackClock {
                         position_ms: self.position_ms(now_ms),
                         timestamp_ms: now_ms,
                         speed,
@@ -210,10 +194,10 @@ impl Player {
 
     /// Takes a new position anchor; a jump away from where the old one would
     /// be by now is reported as `Seeked`.
-    fn move_to(&mut self, new: Option<Anchor>) -> Option<Time> {
+    fn move_to(&mut self, new: Option<PlaybackClock>) -> Option<Time> {
         let new = new?;
-        let jumped = (new.position_ms - self.anchor.at(new.timestamp_ms)).abs() > SEEK_TOLERANCE_MS;
-        self.anchor = new;
+        let jumped = new.position_ms.abs_diff(self.clock.at(new.timestamp_ms)) > SEEK_TOLERANCE_MS;
+        self.clock = new;
         jumped.then(|| Time::from_millis(new.position_ms))
     }
 
@@ -224,7 +208,7 @@ impl Player {
         }
         if self.item != before.item {
             changed.push(Property::Metadata(self.metadata()));
-            changed.push(Property::CanSeek(self.item.is_some()));
+            changed.push(Property::CanSeek(self.can_seek()));
         }
         if self.volume != before.volume {
             changed.push(Property::Volume(self.mpris_volume()));
@@ -283,13 +267,30 @@ impl Player {
 
     /// The position now, inside the track.
     pub fn position_ms(&self, now_ms: i64) -> i64 {
-        let end = self
-            .item
-            .as_ref()
-            .map_or(i64::MAX, |item| item.duration_ms)
-            .max(0);
-        let end = if end == 0 { i64::MAX } else { end };
-        self.anchor.at(now_ms).clamp(0, end)
+        let duration_ms = self.item.as_ref().map_or(0, |item| item.duration_ms);
+        self.clock.within(now_ms, duration_ms)
+    }
+
+    pub fn shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    pub fn can_seek(&self) -> bool {
+        self.item.is_some()
+    }
+
+    /// `pause` while playing, else `play`.
+    pub fn toggle_play_command(&self) -> Value {
+        let playing = self.playback_status() == PlaybackStatus::Playing;
+        command(if playing { "pause" } else { "play" }, Value::Null)
+    }
+
+    /// The `seek` command for an MPRIS `Seek` by `offset_ms`, held inside the
+    /// track.
+    pub fn seek_by(&self, offset_ms: i64, now_ms: i64) -> Option<Value> {
+        let end = self.item.as_ref()?.duration_ms;
+        let target = self.position_ms(now_ms).saturating_add(offset_ms).max(0);
+        self.seek_to(None, if end > 0 { target.min(end) } else { target })
     }
 
     /// The `seek` command for an MPRIS position, or `None` when the position
@@ -311,6 +312,10 @@ pub fn command(name: &str, fields: Value) -> Value {
         frame.extend(fields.clone());
     }
     frame
+}
+
+pub fn shuffle_command(enabled: bool) -> Value {
+    command("set_shuffle", json!({ "enabled": enabled }))
 }
 
 pub fn volume_command(volume: f64) -> Value {
@@ -339,16 +344,12 @@ pub fn repeat_commands(status: LoopStatus) -> [Value; 2] {
 
 /// The `play` command for an MPRIS `OpenUri`; only playable Spotify URIs pass.
 pub fn open_command(uri: &str) -> Option<Value> {
-    let mut parts = uri.split(':');
-    let playable = parts.next() == Some("spotify")
-        && matches!(
-            parts.next(),
-            Some("track" | "album" | "playlist" | "episode" | "show" | "artist")
-        )
-        && parts.next().is_some_and(|id| {
-            (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        })
-        && parts.next().is_none();
+    let Uri { kind, id } = Uri::parse(uri)?;
+    let playable = matches!(
+        kind,
+        "track" | "album" | "playlist" | "episode" | "show" | "artist"
+    ) && (1..=64).contains(&id.len())
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric());
     playable.then(|| command("play", json!({ "uri": uri })))
 }
 
@@ -369,6 +370,8 @@ pub fn track_id(uri: &str) -> TrackId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW: i64 = 1_000_000;
 
     fn snapshot() -> Value {
         json!({
@@ -400,19 +403,19 @@ mod tests {
 
     fn playing() -> Player {
         let mut player = Player::default();
-        player.apply(&json!({ "type": "auth_state", "logged_in": true }));
-        player.apply(&snapshot());
+        player.apply_at(&json!({ "type": "auth_state", "logged_in": true }), NOW);
+        player.apply_at(&snapshot(), NOW);
         player
     }
 
     #[test]
     fn a_playback_snapshot_becomes_mpris_state() {
         let mut player = Player::default();
-        let login = player.apply(&json!({ "type": "auth_state", "logged_in": true }));
+        let login = player.apply_at(&json!({ "type": "auth_state", "logged_in": true }), NOW);
         assert!(login.refresh, "a login asks Soloist for its state");
         assert!(login.properties.is_empty());
 
-        let update = player.apply(&snapshot());
+        let update = player.apply_at(&snapshot(), NOW);
         assert_eq!(update.properties.len(), 6);
         assert!(matches!(
             update.properties[0],
@@ -464,38 +467,50 @@ mod tests {
     #[test]
     fn granular_events_change_one_property_each() {
         let mut player = playing();
-        let paused = player.apply(&json!({ "type": "playback_changed", "status": "paused" }));
+        let paused = player.apply_at(
+            &json!({ "type": "playback_changed", "status": "paused" }),
+            NOW,
+        );
         assert_eq!(paused.properties.len(), 1);
         assert!(matches!(
             paused.properties[0],
             Property::PlaybackStatus(PlaybackStatus::Paused)
         ));
-        let again = player.apply(&json!({ "type": "playback_changed", "status": "paused" }));
+        let again = player.apply_at(
+            &json!({ "type": "playback_changed", "status": "paused" }),
+            NOW,
+        );
         assert!(
             again.properties.is_empty(),
             "an unchanged state is not announced"
         );
 
-        let buffering = player.apply(&json!({ "type": "playback_changed", "status": "buffering" }));
+        let buffering = player.apply_at(
+            &json!({ "type": "playback_changed", "status": "buffering" }),
+            NOW,
+        );
         assert!(matches!(
             buffering.properties[0],
             Property::PlaybackStatus(PlaybackStatus::Playing)
         ));
 
-        let volume = player.apply(&json!({ "type": "volume_changed", "volume": 42 }));
+        let volume = player.apply_at(&json!({ "type": "volume_changed", "volume": 42 }), NOW);
         assert!(matches!(&volume.properties[..], [Property::Volume(v)] if *v == 0.42));
 
-        let options = player.apply(&json!({
-          "type": "options_changed",
-          "options": { "shuffle": false, "repeat": "track" },
-        }));
+        let options = player.apply_at(
+            &json!({
+              "type": "options_changed",
+              "options": { "shuffle": false, "repeat": "track" },
+            }),
+            NOW,
+        );
         assert_eq!(options.properties.len(), 2);
         assert_eq!(player.loop_status(), LoopStatus::Track);
 
-        let track = player.apply(&json!({
+        let track = player.apply_at(&json!({
           "type": "track_changed",
           "item": { "uri": "spotify:episode:abc", "decorations": { "identity": { "name": "Talk" } } },
-        }));
+        }), NOW);
         assert_eq!(track.properties.len(), 2, "metadata and CanSeek");
         assert_eq!(player.metadata().title(), Some("Talk"));
         assert_eq!(player.metadata().length(), None);
@@ -507,7 +522,10 @@ mod tests {
             json!({ "type": "context_changed", "context": {} }),
             json!("not an event"),
         ] {
-            assert!(player.apply(&ignored).properties.is_empty(), "{ignored}");
+            assert!(
+                player.apply_at(&ignored, NOW).properties.is_empty(),
+                "{ignored}"
+            );
         }
     }
 
@@ -542,16 +560,22 @@ mod tests {
         assert_eq!(player.position_ms(1_010_000), 55_000);
         assert_eq!(player.position_ms(9_000_000), 210_000, "never past the end");
 
-        let drift = player.apply(&json!({
-          "type": "position_sync",
-          "position": { "position_ms": 50_200, "timestamp_ms": 1_005_000, "speed": 1.0 },
-        }));
+        let drift = player.apply_at(
+            &json!({
+              "type": "position_sync",
+              "position": { "position_ms": 50_200, "timestamp_ms": 1_005_000, "speed": 1.0 },
+            }),
+            NOW,
+        );
         assert_eq!(drift.seeked, None, "the clock explains this position");
 
-        let pause = player.apply(&json!({
-          "type": "position_sync",
-          "position": { "position_ms": 60_200, "timestamp_ms": 1_015_000, "speed": 0.0 },
-        }));
+        let pause = player.apply_at(
+            &json!({
+              "type": "position_sync",
+              "position": { "position_ms": 60_200, "timestamp_ms": 1_015_000, "speed": 0.0 },
+            }),
+            NOW,
+        );
         assert_eq!(pause.seeked, None);
         assert_eq!(
             player.position_ms(2_000_000),
@@ -559,17 +583,20 @@ mod tests {
             "a paused position stands still"
         );
 
-        let seek = player.apply(&json!({
-          "type": "position_sync",
-          "position": { "position_ms": 120_000, "timestamp_ms": 2_000_000, "speed": 1.0 },
-        }));
+        let seek = player.apply_at(
+            &json!({
+              "type": "position_sync",
+              "position": { "position_ms": 120_000, "timestamp_ms": 2_000_000, "speed": 1.0 },
+            }),
+            NOW,
+        );
         assert_eq!(seek.seeked, Some(Time::from_millis(120_000)));
     }
 
     #[test]
     fn a_logout_or_a_lost_connection_stops_the_player() {
         let mut player = playing();
-        let update = player.apply(&json!({ "type": "auth_state", "logged_in": false }));
+        let update = player.apply_at(&json!({ "type": "auth_state", "logged_in": false }), NOW);
         assert_eq!(player, Player::default());
         assert!(matches!(
             update.properties[0],

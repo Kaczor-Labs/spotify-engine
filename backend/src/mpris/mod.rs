@@ -20,7 +20,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-const RETRY: Duration = Duration::from_secs(2);
+/// Each failed connect in a row doubles the wait before the next, up to
+/// `RETRY_MAX`.
+const RETRY_MIN: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(8);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Soloist's largest frame is a queue of 80 tracks; this is far above it.
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -72,21 +75,14 @@ fn discovered(address: &str, port: &str) -> Result<SocketAddr> {
 
 /// Soloist's default data directory on Linux.
 pub fn default_soloist_data_dir() -> Result<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .map(|base| base.join("soloist"))
-        .context("HOME is not set; pass --soloist-data-dir")
+    Ok(crate::platform::xdg_dir("XDG_DATA_HOME", ".local/share")
+        .context("HOME is not set; pass --soloist-data-dir")?
+        .join("soloist"))
 }
 
 fn small_file(path: &Path) -> Result<String> {
-    use std::io::Read;
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(64).read_to_string(&mut text))
-        .with_context(|| format!("could not read {}", path.display()))?;
-    Ok(text)
+    crate::platform::read_bounded_utf8(path, 64)
+        .with_context(|| format!("could not read {}", path.display()))
 }
 
 impl Endpoint {
@@ -181,8 +177,8 @@ impl PlayerInterface for Bridge {
         self.simple("pause")
     }
     async fn play_pause(&self) -> fdo::Result<()> {
-        let playing = self.player().playback_status() == PlaybackStatus::Playing;
-        self.simple(if playing { "pause" } else { "play" })
+        let toggle = self.player().toggle_play_command();
+        self.send(toggle)
     }
     /// Soloist has no stop; pausing is the closest it offers.
     async fn stop(&self) -> fdo::Result<()> {
@@ -192,19 +188,7 @@ impl PlayerInterface for Bridge {
         self.simple("play")
     }
     async fn seek(&self, offset: Time) -> fdo::Result<()> {
-        let seek = {
-            let player = self.player();
-            let end = player
-                .item
-                .as_ref()
-                .map_or(0, |item| item.duration_ms)
-                .max(0);
-            let target = player
-                .position_ms(now_ms())
-                .saturating_add(offset.as_millis())
-                .max(0);
-            player.seek_to(None, if end > 0 { target.min(end) } else { target })
-        };
+        let seek = self.player().seek_by(offset.as_millis(), now_ms());
         seek.map_or(Ok(()), |seek| self.send(seek))
     }
     async fn set_position(&self, track_id: TrackId, position: Time) -> fdo::Result<()> {
@@ -235,14 +219,11 @@ impl PlayerInterface for Bridge {
         Ok(())
     }
     async fn shuffle(&self) -> fdo::Result<bool> {
-        Ok(self.player().shuffle)
+        Ok(self.player().shuffle())
     }
     async fn set_shuffle(&self, shuffle: bool) -> ZbusResult<()> {
-        self.send(command(
-            "set_shuffle",
-            serde_json::json!({ "enabled": shuffle }),
-        ))
-        .map_err(Into::into)
+        self.send(state::shuffle_command(shuffle))
+            .map_err(Into::into)
     }
     async fn metadata(&self) -> fdo::Result<Metadata> {
         Ok(self.player().metadata())
@@ -275,7 +256,7 @@ impl PlayerInterface for Bridge {
         Ok(true)
     }
     async fn can_seek(&self) -> fdo::Result<bool> {
-        Ok(self.player().item.is_some())
+        Ok(self.player().can_seek())
     }
     async fn can_control(&self) -> fdo::Result<bool> {
         Ok(true)
@@ -335,13 +316,17 @@ where
                 None | Some(Ok(Message::Close(_))) => return Ok(()),
                 Some(Err(error)) => return Err(error.into()),
                 Some(Ok(Message::Text(text))) => {
-                    let Ok(event) = serde_json::from_str::<Value>(text.as_str()) else {
-                        continue;
+                    let event = match serde_json::from_str::<Value>(text.as_str()) {
+                        Ok(event) => event,
+                        Err(error) => {
+                            log::warn!("Soloist sent a frame that is not JSON: {error}");
+                            continue;
+                        }
                     };
                     if event["type"] == "error" {
                         log::warn!("Soloist refused a command: {}", event["message"]);
                     }
-                    let update = bridge.player().apply(&event);
+                    let update = bridge.player().apply_at(&event, now_ms());
                     let refresh = update.refresh;
                     publish(update).await?;
                     if refresh {
@@ -366,6 +351,30 @@ fn watch_host(gone: watch::Sender<bool>) {
     });
 }
 
+/// Resolves on SIGTERM, SIGINT or, with `exit_with_host`, the end of stdin.
+fn shutdown_signal(exit_with_host: bool) -> Result<impl std::future::Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (host_gone, mut host) = watch::channel(false);
+    if exit_with_host {
+        watch_host(host_gone);
+    }
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = host.wait_for(|gone| *gone), if exit_with_host => {}
+        }
+    })
+}
+
+/// The wait before the next connect after `failures` failed ones in a row.
+fn retry_delay(failures: u32) -> Duration {
+    RETRY_MIN
+        .saturating_mul(1u32.checked_shl(failures).unwrap_or(u32::MAX))
+        .min(RETRY_MAX)
+}
+
 /// Runs until SIGTERM, SIGINT or, with `exit_with_host`, the end of stdin.
 /// Soloist may start later, stop or restart at any time; the MPRIS name stays
 /// and shows a stopped player while it is away.
@@ -384,35 +393,32 @@ pub async fn serve(endpoint: Endpoint, exit_with_host: bool) -> Result<()> {
     )
     .await
     .context("could not join the session D-Bus")?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let (host_gone, mut host) = watch::channel(false);
-    if exit_with_host {
-        watch_host(host_gone);
-    }
+    let shutdown = shutdown_signal(exit_with_host)?;
+    tokio::pin!(shutdown);
+    let mut failures: u32 = 0;
     loop {
         let outcome = tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            _ = host.wait_for(|gone| *gone), if exit_with_host => break,
+            () = &mut shutdown => break,
             outcome = connection(&endpoint, server.imp(), &mut pending, |update| publish(&server, update)) => outcome,
         };
         let bridge = server.imp();
         if bridge.connected.swap(false, Ordering::Relaxed) {
+            failures = 0;
             match outcome {
                 Ok(()) => log::info!("Soloist closed the WebSocket"),
                 Err(error) => log::warn!("lost Soloist: {error:#}"),
             }
-        } else if let Err(error) = outcome {
-            log::debug!("Soloist is not reachable: {error:#}");
+        } else {
+            failures = failures.saturating_add(1);
+            if let Err(error) = outcome {
+                log::debug!("Soloist is not reachable: {error:#}");
+            }
         }
         let stopped = bridge.player().reset();
         publish(&server, stopped).await?;
         tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
-            _ = host.wait_for(|gone| *gone), if exit_with_host => break,
-            _ = tokio::time::sleep(RETRY) => {}
+            () = &mut shutdown => break,
+            () = tokio::time::sleep(retry_delay(failures)) => {}
         }
     }
     Ok(())
@@ -479,9 +485,16 @@ mod tests {
             serde_json::json!({ "type": "command", "command": "pause" })
         );
         assert_eq!(bridge.player().playback_status(), PlaybackStatus::Playing);
-        assert_eq!(bridge.player().volume, 30);
+        assert_eq!(bridge.player().mpris_volume(), 0.3);
         assert_eq!(*announced.lock().unwrap(), 2, "status and volume");
         fake.await.unwrap();
+    }
+
+    #[test]
+    fn reconnects_back_off_to_a_cap() {
+        let delays: Vec<u64> = (0..6).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 8, 8]);
+        assert_eq!(retry_delay(u32::MAX), RETRY_MAX);
     }
 
     #[test]

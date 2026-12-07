@@ -2,16 +2,14 @@
 //! Search through Pathfinder's persisted `searchDesktop` query. Pathfinder
 //! ranks; the catalogue objects come from extended-metadata.
 
-use super::catalog::{full_artists, full_tracks};
-use super::json;
-use super::metadata::get_many;
-use super::router::{Paging, api_error, query_value};
+use super::api::{PageUrl, Query, api_error, upstream_error};
+use super::json::{self, Uri};
+use super::metadata::hydrate;
 use super::session::SpotifySession;
-use librespot_metadata::{Album, Episode, Show};
+use librespot_metadata::{Album, Artist, Episode, Show, Track};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -28,8 +26,6 @@ const SEARCH_DESKTOP_HASHES: &[&str] = &[
 const RESULT_TTL: Duration = Duration::from_secs(15);
 const MAX_LIMIT: usize = 50;
 
-static WORKING_HASH: AtomicUsize = AtomicUsize::new(0);
-static HASHES: OnceLock<Vec<String>> = OnceLock::new();
 const MAX_OVERRIDE_HASHES: usize = 16;
 const MAX_HASHES_FILE_BYTES: u64 = 64 * 1024;
 
@@ -70,27 +66,28 @@ fn candidates(overrides: &[String]) -> Vec<String> {
     hashes
 }
 
-/// Loads `--hashes-file` once at startup, so a rotated hash needs no new build.
-pub fn read_hashes_file(path: &std::path::Path) -> anyhow::Result<()> {
-    use std::io::Read;
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| {
-            file.take(MAX_HASHES_FILE_BYTES + 1)
-                .read_to_string(&mut text)
-        })
+/// The hashes of `--hashes-file`, read once at startup, so a rotated hash
+/// needs no new build.
+pub fn read_hashes_file(path: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let text = crate::platform::read_bounded_utf8(path, MAX_HASHES_FILE_BYTES)
         .map_err(|error| anyhow::anyhow!("could not read {}: {error}", path.display()))?;
-    if text.len() as u64 > MAX_HASHES_FILE_BYTES {
-        anyhow::bail!("{} is larger than 64 KiB", path.display());
-    }
-    let overrides = parse_hashes(&text)
-        .map_err(|error| anyhow::anyhow!("{} is not a hashes file: {error}", path.display()))?;
-    let _ = HASHES.set(candidates(&overrides));
-    Ok(())
+    parse_hashes(&text)
+        .map_err(|error| anyhow::anyhow!("{} is not a hashes file: {error}", path.display()))
 }
 
-fn hashes() -> &'static [String] {
-    HASHES.get_or_init(|| candidates(&[]))
+/// The `searchDesktop` hashes to try, and the one that answered last.
+pub struct SearchHashes {
+    hashes: Vec<String>,
+    working: AtomicUsize,
+}
+
+impl SearchHashes {
+    pub fn new(overrides: &[String]) -> Self {
+        Self {
+            hashes: candidates(overrides),
+            working: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// Asks `query` with each hash from `start` on. Spotify answers a retired hash
@@ -114,7 +111,7 @@ where
             Err(error) if error.kind == librespot_core::error::ErrorKind::FailedPrecondition => {
                 log::warn!("searchDesktop hash {} is retired", &hashes[index][..8]);
             }
-            Err(error) => return Err(super::router::upstream_error(error)),
+            Err(error) => return Err(upstream_error(error)),
         }
     }
     Err(api_error(
@@ -123,12 +120,11 @@ where
     ))
 }
 
-type Cache = HashMap<(String, usize, usize), (Value, Instant)>;
+type Answers = HashMap<(String, usize, usize), (Value, Instant)>;
 
-fn cache() -> &'static Mutex<Cache> {
-    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
+/// Pathfinder answers of this session, by term, offset and limit.
+#[derive(Default)]
+pub struct Cache(Mutex<Answers>);
 
 /// Web API field filters (`track:"x" artist:"y"`, `isrc:CODE`) as plain search
 /// terms: Pathfinder takes free text.
@@ -151,11 +147,12 @@ fn search_term(query: &str) -> String {
 
 async fn search_v2(
     session: &SpotifySession,
+    hashes: &SearchHashes,
     term: &str,
     offset: usize,
     limit: usize,
 ) -> anyhow::Result<Value> {
-    let mut cache = cache().lock().await;
+    let mut cache = session.caches().search.0.lock().await;
     cache.retain(|_, (_, at)| at.elapsed() < RESULT_TTL);
     let key = (term.to_string(), offset, limit);
     if let Some((value, _)) = cache.get(&key) {
@@ -173,7 +170,8 @@ async fn search_v2(
       "includeAuthors": false,
     });
     let api = session.api();
-    let (index, result) = rotate(hashes(), WORKING_HASH.load(Ordering::Relaxed), |hash| {
+    let start = hashes.working.load(Ordering::Relaxed);
+    let (index, result) = rotate(&hashes.hashes, start, |hash| {
         let variables = variables.clone();
         let api = &api;
         async move {
@@ -182,7 +180,7 @@ async fn search_v2(
         }
     })
     .await?;
-    WORKING_HASH.store(index, Ordering::Relaxed);
+    hashes.working.store(index, Ordering::Relaxed);
     cache.insert(key, (result.clone(), Instant::now()));
     Ok(result)
 }
@@ -201,8 +199,13 @@ fn total(section: &Value) -> usize {
 }
 
 fn playlist(data: &Value) -> Option<Value> {
-    let uri = data["uri"].as_str()?;
-    let id = uri.strip_prefix("spotify:playlist:")?;
+    let Some(Uri {
+        kind: "playlist",
+        id,
+    }) = Uri::parse(data["uri"].as_str()?)
+    else {
+        return None;
+    };
     let owner = &data["ownerV2"]["data"];
     let username = owner["username"].as_str().unwrap_or_default();
     let images: Vec<Value> = data["images"]["items"]
@@ -212,73 +215,63 @@ fn playlist(data: &Value) -> Option<Value> {
     .filter_map(|image| image["sources"].get(0))
     .map(|source| json!({ "url": source["url"], "width": source["width"], "height": source["height"] }))
     .collect();
-    Some(json!({
-      "id": id,
-      "uri": uri,
-      "type": "playlist",
-      "href": format!("https://api.spotify.com/v1/playlists/{id}"),
-      "external_urls": { "spotify": format!("https://open.spotify.com/playlist/{id}") },
-      "name": data["name"].as_str().unwrap_or_default(),
-      "description": data["description"].as_str().unwrap_or_default(),
-      "collaborative": false,
-      "images": images,
-      "owner": {
-        "id": username,
-        "display_name": owner["name"].as_str().unwrap_or(username),
-        "type": "user",
-        "uri": format!("spotify:user:{username}"),
-        "href": format!("https://api.spotify.com/v1/users/{username}"),
-        "external_urls": { "spotify": format!("https://open.spotify.com/user/{username}") },
-      },
-      "snapshot_id": "",
-      "items": { "href": "", "total": 0 },
-    }))
+    Some(json::playlist(
+        id,
+        json::PlaylistInfo {
+            name: data["name"].as_str().unwrap_or_default(),
+            description: data["description"].as_str().unwrap_or_default(),
+            collaborative: false,
+            images: Value::Array(images),
+            owner: json::user(username, owner["name"].as_str().unwrap_or(username)),
+            snapshot_id: String::new(),
+            total: 0,
+        },
+    ))
 }
 
 /// `GET search`: one Web API page per requested type.
-pub async fn search(session: &SpotifySession, query: &[(&str, String)]) -> anyhow::Result<Value> {
-    let term = search_term(query_value(query, "q").unwrap_or_default());
+pub async fn search(
+    session: &SpotifySession,
+    hashes: &SearchHashes,
+    query: Query<'_>,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
+    let term = search_term(query.get("q").unwrap_or_default());
     if term.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "No search query"));
     }
-    let paging = Paging::from_query(query, 20);
+    let paging = query.paging(20);
     let limit = paging.limit.min(MAX_LIMIT);
-    let result = search_v2(session, &term, paging.offset, limit).await?;
+    let result = search_v2(session, hashes, &term, paging.offset, limit).await?;
     let page = |items: Vec<Value>, section: &Value| {
-        json::page(items, paging.offset, limit, total(section))
+        json::page(items, paging.offset, limit, total(section), url)
     };
 
     let mut answer = serde_json::Map::new();
-    for kind in query_value(query, "type").unwrap_or("track").split(',') {
+    for kind in query.get("type").unwrap_or("track").split(',') {
         match kind {
             "track" => {
                 let section = &result["tracksV2"];
-                let items = full_tracks(session, &uris(section, "/item/data/uri")).await?;
+                let uris = uris(section, "/item/data/uri");
+                let items = hydrate::<Track>(session, &uris, json::track_full).await?;
                 answer.insert("tracks".into(), page(items, section));
             }
             "album" => {
                 let section = &result["albumsV2"];
-                let items = get_many::<Album>(session, &uris(section, "/data/uri"))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .map(|album| json::album_simplified(&album))
-                    .collect();
+                let uris = uris(section, "/data/uri");
+                let items = hydrate::<Album>(session, &uris, json::album_simplified).await?;
                 answer.insert("albums".into(), page(items, section));
             }
             "artist" => {
                 let section = &result["artists"];
-                let items = full_artists(session, &uris(section, "/data/uri")).await?;
+                let uris = uris(section, "/data/uri");
+                let items = hydrate::<Artist>(session, &uris, json::artist_full).await?;
                 answer.insert("artists".into(), page(items, section));
             }
             "show" => {
                 let section = &result["podcasts"];
-                let items = get_many::<Show>(session, &uris(section, "/data/uri"))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .map(|show| json::show_simplified(&show))
-                    .collect();
+                let uris = uris(section, "/data/uri");
+                let items = hydrate::<Show>(session, &uris, json::show_simplified).await?;
                 answer.insert("shows".into(), page(items, section));
             }
             "episode" => {
@@ -288,12 +281,8 @@ pub async fn search(session: &SpotifySession, query: &[(&str, String)]) -> anyho
                         "Spotify episode search is unavailable",
                     )
                 })?;
-                let items = get_many::<Episode>(session, &uris(section, "/data/uri"))
-                    .await?
-                    .into_iter()
-                    .flatten()
-                    .map(|episode| json::episode_full(&episode))
-                    .collect();
+                let uris = uris(section, "/data/uri");
+                let items = hydrate::<Episode>(session, &uris, json::episode_full).await?;
                 answer.insert("episodes".into(), page(items, section));
             }
             "playlist" => {
@@ -315,10 +304,6 @@ pub async fn search(session: &SpotifySession, query: &[(&str, String)]) -> anyho
         }
     }
     Ok(Value::Object(answer))
-}
-
-pub async fn clear_cache() {
-    cache().lock().await.clear();
 }
 
 #[cfg(test)]
@@ -407,7 +392,7 @@ mod tests {
         .await
         .unwrap_err();
         let refusal = error
-            .downcast_ref::<crate::spotify::SpotifyApiError>()
+            .downcast_ref::<crate::spotify::api::SpotifyApiError>()
             .unwrap();
         assert_eq!(refusal.status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(error.to_string().contains("retired"), "{error}");
@@ -425,7 +410,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 1);
         let refusal = error
-            .downcast_ref::<crate::spotify::SpotifyApiError>()
+            .downcast_ref::<crate::spotify::api::SpotifyApiError>()
             .unwrap();
         assert_eq!(refusal.status, StatusCode::UNAUTHORIZED);
     }

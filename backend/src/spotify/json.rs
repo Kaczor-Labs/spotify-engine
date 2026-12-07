@@ -2,15 +2,52 @@
 //! Web API JSON shapes built from internal metadata, kept to what rspotify's
 //! models require and what the app reads.
 
+use super::api::PageUrl;
 use librespot_core::SpotifyUri;
 use librespot_metadata::album::AlbumType;
 use librespot_metadata::artist::Artists;
 use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Episode, Show, Track};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
-pub fn image_url(file_id: &librespot_core::FileId) -> String {
-    format!("https://i.scdn.co/image/{}", file_id.to_base16())
+/// A `spotify:<kind>:<id>` uri; the id is everything after the kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Uri<'a> {
+    pub kind: &'a str,
+    pub id: &'a str,
+}
+
+impl<'a> Uri<'a> {
+    pub fn parse(uri: &'a str) -> Option<Self> {
+        let (kind, id) = uri.strip_prefix("spotify:")?.split_once(':')?;
+        Some(Self { kind, id })
+    }
+}
+
+impl std::fmt::Display for Uri<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "spotify:{}:{}", self.kind, self.id)
+    }
+}
+
+pub fn uri(kind: &str, id: &str) -> String {
+    Uri { kind, id }.to_string()
+}
+
+/// The Spotify CDN address of an image file.
+pub fn image_url(file_id: &[u8]) -> String {
+    format!("https://i.scdn.co/image/{}", hex::encode(file_id))
+}
+
+/// The edge length in pixels a named cover size stands for.
+pub fn cover_size(name: &str) -> Option<u32> {
+    match name {
+        "xlarge" => Some(1280),
+        "large" => Some(640),
+        "default" => Some(300),
+        "small" => Some(64),
+        _ => None,
+    }
 }
 
 /// Largest first, as the Web API lists them.
@@ -22,7 +59,7 @@ pub fn images(images: &Images) -> Value {
             .into_iter()
             .map(|image| {
                 json!({
-                  "url": image_url(&image.id),
+                  "url": image_url(&image.id.0),
                   "width": (image.width > 0).then_some(image.width),
                   "height": (image.height > 0).then_some(image.height),
                 })
@@ -31,25 +68,11 @@ pub fn images(images: &Images) -> Value {
     )
 }
 
-fn kind_of(uri: &SpotifyUri) -> &'static str {
-    match uri {
-        SpotifyUri::Track { .. } => "track",
-        SpotifyUri::Album { .. } => "album",
-        SpotifyUri::Artist { .. } => "artist",
-        SpotifyUri::Episode { .. } => "episode",
-        SpotifyUri::Show { .. } => "show",
-        SpotifyUri::Playlist { .. } => "playlist",
-        _ => "unknown",
-    }
-}
-
 /// The `id`, `uri`, `type`, `href` and `external_urls` every object carries.
-fn identity(uri: &SpotifyUri) -> serde_json::Map<String, Value> {
-    let id = uri.to_id();
-    let kind = kind_of(uri);
-    let mut object = serde_json::Map::new();
+fn identity(kind: &str, id: &str) -> Map<String, Value> {
+    let mut object = Map::new();
     object.insert("id".into(), json!(id));
-    object.insert("uri".into(), json!(uri.to_uri()));
+    object.insert("uri".into(), json!(uri(kind, id)));
     object.insert("type".into(), json!(kind));
     object.insert(
         "href".into(),
@@ -62,7 +85,11 @@ fn identity(uri: &SpotifyUri) -> serde_json::Map<String, Value> {
     object
 }
 
-fn with(mut object: serde_json::Map<String, Value>, fields: Value) -> Value {
+fn item_identity(uri: &SpotifyUri) -> Map<String, Value> {
+    identity(uri.item_type(), &uri.to_id())
+}
+
+fn with(mut object: Map<String, Value>, fields: Value) -> Value {
     if let Value::Object(fields) = fields {
         object.extend(fields);
     }
@@ -70,7 +97,7 @@ fn with(mut object: serde_json::Map<String, Value>, fields: Value) -> Value {
 }
 
 pub fn artist_ref(uri: &SpotifyUri, name: &str) -> Value {
-    with(identity(uri), json!({ "name": name }))
+    with(item_identity(uri), json!({ "name": name }))
 }
 
 pub fn artist_refs(artists: &Artists) -> Value {
@@ -97,7 +124,7 @@ fn release_year(date: &librespot_core::date::Date) -> String {
 
 pub fn album_simplified(album: &Album) -> Value {
     with(
-        identity(&album.id),
+        item_identity(&album.id),
         json!({
           "name": album.name,
           "album_type": album_type(album.album_type),
@@ -112,7 +139,7 @@ pub fn album_simplified(album: &Album) -> Value {
 
 pub fn track_simplified(track: &Track) -> Value {
     with(
-        identity(&track.id),
+        item_identity(&track.id),
         json!({
           "name": track.name,
           "artists": artist_refs(&track.artists),
@@ -150,7 +177,7 @@ pub fn artist_full(artist: &Artist) -> Value {
         &artist.portraits
     };
     with(
-        identity(&artist.id),
+        item_identity(&artist.id),
         json!({
           "name": artist.name,
           "images": images(portraits),
@@ -176,7 +203,7 @@ pub fn album_full(album: &Album, tracks: Value) -> Value {
 pub fn episode_simplified(episode: &Episode) -> Value {
     let published = &episode.publish_time;
     with(
-        identity(&episode.id),
+        item_identity(&episode.id),
         json!({
           "name": episode.name,
           "description": episode.description,
@@ -219,7 +246,7 @@ pub fn episode_full(episode: &Episode) -> Value {
 
 pub fn show_simplified(show: &Show) -> Value {
     with(
-        identity(&show.id),
+        item_identity(&show.id),
         json!({
           "name": show.name,
           "description": show.description,
@@ -243,10 +270,49 @@ pub fn show_full(show: &Show, episodes: Value) -> Value {
     value
 }
 
+/// A Web API user.
+pub fn user(username: &str, display_name: &str) -> Value {
+    with(
+        identity("user", username),
+        json!({ "display_name": display_name }),
+    )
+}
+
+/// What a simplified playlist object says about one playlist.
+pub struct PlaylistInfo<'a> {
+    pub name: &'a str,
+    pub description: &'a str,
+    pub collaborative: bool,
+    pub images: Value,
+    pub owner: Value,
+    pub snapshot_id: String,
+    pub total: i64,
+}
+
+/// A simplified playlist. The item count goes out as `items` and as the
+/// older `tracks`, as the Web API sends both.
+pub fn playlist(id: &str, info: PlaylistInfo) -> Value {
+    let items = json!({ "href": "", "total": info.total });
+    with(
+        identity("playlist", id),
+        json!({
+          "name": info.name,
+          "description": info.description,
+          "collaborative": info.collaborative,
+          "public": null,
+          "images": info.images,
+          "owner": info.owner,
+          "snapshot_id": info.snapshot_id,
+          "items": items,
+          "tracks": items,
+        }),
+    )
+}
+
 /// A Web API page. `next` is set while items remain, as callers loop on it.
-pub fn page(items: Vec<Value>, offset: usize, limit: usize, total: usize) -> Value {
+pub fn page(items: Vec<Value>, offset: usize, limit: usize, total: usize, url: &PageUrl) -> Value {
     let next = (offset + items.len() < total && !items.is_empty())
-        .then(|| format!("internal://page?offset={}", offset + items.len()));
+        .then(|| url.with("offset", &(offset + items.len()).to_string()));
     json!({
       "href": "",
       "items": items,
@@ -264,12 +330,23 @@ mod tests {
 
     #[test]
     fn a_page_has_a_next_link_only_while_items_remain() {
-        let first = page(vec![json!(1), json!(2)], 0, 2, 3);
-        assert!(first["next"].is_string());
-        let last = page(vec![json!(3)], 2, 2, 3);
+        let url = PageUrl::new("/me/tracks", Default::default());
+        let first = page(vec![json!(1), json!(2)], 0, 2, 3, &url);
+        assert_eq!(
+            first["next"],
+            "https://api.spotify.com/v1/me/tracks?offset=2"
+        );
+        let last = page(vec![json!(3)], 2, 2, 3, &url);
         assert!(last["next"].is_null());
-        let empty = page(vec![], 4, 2, 9);
+        let empty = page(vec![], 4, 2, 9, &url);
         assert!(empty["next"].is_null(), "an empty page must end the loop");
+    }
+
+    #[test]
+    fn an_owner_deserializes_as_a_public_user() {
+        let user: rspotify_model::PublicUser = serde_json::from_value(user("jay", "jay")).unwrap();
+        assert_eq!(rspotify_model::Id::id(&user.id), "jay");
+        assert_eq!(user.display_name.as_deref(), Some("jay"));
     }
 
     #[test]

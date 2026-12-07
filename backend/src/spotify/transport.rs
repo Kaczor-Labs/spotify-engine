@@ -4,42 +4,105 @@ use super::collection::{
     CollectionItem, ContainsRequest, ContainsResponse, PageRequest, PageResponse, WriteRequest,
 };
 use bytes::Bytes;
-use http::{HeaderMap, Method};
-use librespot_core::{Error, SpotifyId, session::Session, spclient::SpClient};
+use http::{HeaderMap, Method, StatusCode};
+use librespot_core::http_client::HttpClientError;
+use librespot_core::spclient::{SpClient, TransferRequest};
+use librespot_core::{Error, SpotifyId, session::Session};
 use librespot_protocol::{
-    connect::SetVolumeCommand,
+    connect::{Cluster, PutStateRequest, SetVolumeCommand},
+    extended_metadata::{BatchedEntityRequest, BatchedExtensionResponse},
     playlist4_external::{ListChanges, SelectedListContent},
 };
 use prost::Message as ProstMessage;
 use protobuf::Message;
 use serde_json::{Value, json};
-use std::{ops::Deref, sync::OnceLock, time::Duration};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The client of the requests this module sends itself.
+pub fn client() -> reqwest::Result<reqwest::Client> {
+    crate::platform::http_client(TIMEOUT, true)
+}
+
+/// The status Spotify answered, kept so a retry can tell a passing server
+/// error from a refusal.
+#[derive(Debug)]
+struct HttpStatus(StatusCode);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Spotify returned HTTP {}", self.0.as_u16())
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
+fn status_error(status: StatusCode) -> Error {
+    let answered = HttpStatus(status);
+    match status.as_u16() {
+        400 => Error::invalid_argument(answered),
+        401 => Error::unauthenticated(answered),
+        403 => Error::permission_denied(answered),
+        404 => Error::not_found(answered),
+        412 => Error::failed_precondition(answered),
+        429 => Error::resource_exhausted(answered),
+        _ => Error::unavailable(answered),
+    }
+}
+
+/// The HTTP status of a failed request, from this module or from librespot.
+fn answered_status(error: &Error) -> Option<u16> {
+    if let Some(HttpStatus(status)) = error.error.downcast_ref::<HttpStatus>() {
+        return Some(status.as_u16());
+    }
+    if let Some(HttpClientError::StatusCode(status)) = error.error.downcast_ref::<HttpClientError>()
+    {
+        return Some(status.as_u16());
+    }
+    None
+}
+
+/// Runs an idempotent read again after a passing server error (HTTP 500, 502,
+/// 503 or 504), twice at most.
+async fn retry_read<T, F, Fut>(mut read: F) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, Error>>,
+{
+    let mut attempt = 0;
+    loop {
+        match read().await {
+            Err(error)
+                if attempt < 2
+                    && matches!(answered_status(&error), Some(500 | 502 | 503 | 504)) =>
+            {
+                attempt += 1;
+                log::debug!("Spotify read failed ({error}); retry {attempt}");
+                tokio::time::sleep(Duration::from_millis(400 * attempt)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// An answer that does not parse is a failed upstream call, not a bad request.
+fn unreadable<E>(_: E) -> Error {
+    Error::unavailable("Spotify sent an unreadable answer")
+}
 
 pub struct NativeApi {
     session: Session,
     core: SpClient,
+    http: reqwest::Client,
 }
-impl Deref for NativeApi {
-    type Target = SpClient;
-    fn deref(&self) -> &SpClient {
-        &self.core
-    }
-}
-fn http() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(25))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("TLS client")
-    })
-}
+
 impl NativeApi {
-    pub fn new(session: &Session) -> Self {
+    pub fn new(session: &Session, http: &reqwest::Client) -> Self {
         Self {
             session: session.clone(),
             core: session.spclient().clone(),
+            http: http.clone(),
         }
     }
 
@@ -52,7 +115,8 @@ impl NativeApi {
     ) -> Result<Bytes, Error> {
         let token = self.session.login5().auth_token().await?;
         let client_token = self.core.client_token().await?;
-        let response = http()
+        let response = self
+            .http
             .request(method.clone(), url)
             .headers(headers)
             .bearer_auth(token.access_token)
@@ -63,23 +127,14 @@ impl NativeApi {
             .map_err(|_| Error::unavailable("Spotify request failed"))?;
         let status = response.status();
         if !status.is_success() {
-            let message = format!("Spotify returned HTTP {}", status.as_u16());
-            return Err(match status.as_u16() {
-                400 => Error::invalid_argument(message),
-                401 => Error::unauthenticated(message),
-                403 => Error::permission_denied(message),
-                404 => Error::not_found(message),
-                412 => Error::failed_precondition(message),
-                429 => Error::resource_exhausted(message),
-                _ => Error::unavailable(message),
-            });
+            return Err(status_error(status));
         }
         super::response_bytes(response, 16 * 1024 * 1024)
             .await
             .map_err(|_| Error::unavailable("Spotify response was interrupted or too large"))
     }
 
-    pub async fn request(
+    async fn request(
         &self,
         method: &Method,
         path: &str,
@@ -122,7 +177,71 @@ impl NativeApi {
         )
         .await
     }
-    pub async fn get_collection_page(
+
+    /// The user's playlist list, folders included.
+    pub async fn rootlist(&self, length: usize) -> Result<SelectedListContent, Error> {
+        let bytes = retry_read(|| self.core.get_rootlist(0, Some(length))).await?;
+        SelectedListContent::parse_from_bytes(&bytes).map_err(unreadable)
+    }
+
+    /// `length` items of a playlist from position `from`, with its revision,
+    /// attributes, full length and owner.
+    pub async fn playlist(
+        &self,
+        id: &SpotifyId,
+        from: usize,
+        length: usize,
+    ) -> Result<SelectedListContent, Error> {
+        let path = format!(
+            "/playlist/v2/playlist/{}?decorate=revision,attributes,length,owner&from={from}&length={length}",
+            id.to_base62()
+        );
+        let bytes = retry_read(|| self.request(&Method::GET, &path, None, None)).await?;
+        SelectedListContent::parse_from_bytes(&bytes).map_err(unreadable)
+    }
+
+    pub async fn extended_metadata(
+        &self,
+        request: BatchedEntityRequest,
+    ) -> Result<BatchedExtensionResponse, Error> {
+        retry_read(|| self.core.get_extended_metadata(request.clone())).await
+    }
+
+    /// The public profile of `username`, without its playlists and artists.
+    pub async fn user_profile(&self, username: &str) -> Result<Value, Error> {
+        let bytes = self
+            .core
+            .get_user_profile(username, Some(0), Some(0))
+            .await?;
+        serde_json::from_slice(&bytes).map_err(unreadable)
+    }
+
+    /// A radio station of `count` tracks around the `seed` uri.
+    pub async fn station(&self, seed: &str, count: usize) -> Result<Value, Error> {
+        let bytes = self
+            .core
+            .get_apollo_station("tracks", seed, Some(count), Vec::new(), false)
+            .await?;
+        serde_json::from_slice(&bytes).map_err(unreadable)
+    }
+
+    /// Registers this session's device and returns the account's cluster.
+    pub async fn put_connect_state(&self, request: &PutStateRequest) -> Result<Cluster, Error> {
+        let bytes = self.core.put_connect_state_request(request).await?;
+        Cluster::parse_from_bytes(&bytes).map_err(unreadable)
+    }
+
+    pub async fn transfer(
+        &self,
+        from: &str,
+        to: &str,
+        request: &TransferRequest,
+    ) -> Result<(), Error> {
+        self.core.transfer(from, to, Some(request)).await?;
+        Ok(())
+    }
+
+    pub async fn collection_page(
         &self,
         set: &str,
         token: &str,
@@ -134,7 +253,7 @@ impl NativeApi {
             pagination_token: token.into(),
             limit,
         };
-        let bytes = self.collection("/collection/v2/paging", &request).await?;
+        let bytes = retry_read(|| self.collection("/collection/v2/paging", &request)).await?;
         PageResponse::decode(bytes)
             .map_err(|_| Error::failed_precondition("Invalid Spotify collection response"))
     }
@@ -314,5 +433,39 @@ impl NativeApi {
             Some(&body),
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn calls_until_ok(error: fn() -> Error) -> usize {
+        let mut calls = 0;
+        let _ = retry_read(|| {
+            calls += 1;
+            let failure = (calls < 3).then(error);
+            async move { failure.map_or(Ok(()), Err) }
+        })
+        .await;
+        calls
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_passing_server_error_status_is_read_again() {
+        let unavailable = || status_error(StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(calls_until_ok(unavailable).await, 3);
+        let bad_gateway = || HttpClientError::StatusCode(StatusCode::BAD_GATEWAY).into();
+        assert_eq!(
+            calls_until_ok(bad_gateway).await,
+            3,
+            "librespot's own client"
+        );
+        assert_eq!(
+            calls_until_ok(|| status_error(StatusCode::NOT_FOUND)).await,
+            1
+        );
+        let text_only = || Error::unavailable("timed out after 503 s");
+        assert_eq!(calls_until_ok(text_only).await, 1, "text is not a status");
     }
 }

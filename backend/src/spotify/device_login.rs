@@ -43,10 +43,7 @@ impl PendingLogin {
         &self.auth.user_code
     }
     pub async fn start() -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let client = crate::platform::http_client(Duration::from_secs(20), true)?;
         let response = client
             .post("https://accounts.spotify.com/oauth2/device/authorize")
             .form(&[("client_id", PLAYER_CLIENT_ID), ("scope", SCOPES)])
@@ -90,7 +87,7 @@ impl PendingLogin {
         let mut interval = self.auth.interval.max(1);
         loop {
             if Instant::now() + Duration::from_secs(interval) >= self.deadline {
-                bail!("Sign-in expired. Click Log in to try again.");
+                bail!("Sign-in expired. Log in again.");
             }
             tokio::time::sleep(Duration::from_secs(interval)).await;
             let response = self
@@ -118,7 +115,7 @@ impl PendingLogin {
                 Some("authorization_pending") => {}
                 Some("slow_down") => interval = interval.saturating_add(5),
                 Some("access_denied") => bail!("Spotify sign-in was declined"),
-                Some("expired_token") => bail!("Sign-in expired. Click Log in to try again."),
+                Some("expired_token") => bail!("Sign-in expired. Log in again."),
                 _ => bail!("Spotify could not complete sign-in. Try again."),
             }
         }
