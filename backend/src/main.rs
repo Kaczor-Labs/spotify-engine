@@ -109,7 +109,10 @@ fn main() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("the Tokio runtime starts");
+        .unwrap_or_else(|error| {
+            eprintln!("could not start the Tokio runtime: {error}");
+            std::process::exit(1)
+        });
     let code = runtime.block_on(launch(cli)).unwrap_or_else(|error| {
         eprintln!("{error:#}");
         1

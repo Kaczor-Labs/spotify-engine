@@ -217,13 +217,15 @@ mod tests {
 
     #[test]
     fn preparing_never_clears_staging_that_a_lock_holder_uses() {
-        let store = Store::at(test_dir("store-race"));
+        let root = test_dir("store-race");
+        let store = Store::at(&root);
         let _held = store.lock().unwrap();
         private_dir(&store.staging()).unwrap();
         let download = store.staging().join("download");
         fs::write(&download, b"partial").unwrap();
         store.prepare().unwrap();
         assert!(download.exists(), "another caller's prepare wiped staging");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
