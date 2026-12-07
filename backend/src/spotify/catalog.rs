@@ -137,14 +137,16 @@ pub async fn artist_albums(
     ))
 }
 
+/// The show with its first page of episodes, as the Web API embeds it.
 pub async fn show(session: &SpotifySession, id: &str, url: &PageUrl) -> anyhow::Result<Value> {
     let show = get_one::<Show>(session, &uri("show", id)).await?;
-    let total = show.episodes.len();
+    let paging = Paging {
+        offset: 0,
+        limit: 50,
+    };
     let episodes_url = url.for_path(&format!("/shows/{id}/episodes"));
-    Ok(json::show_full(
-        &show,
-        json::page(Vec::new(), 0, 50, total, &episodes_url),
-    ))
+    let episodes = episode_page(session, &show, paging, &episodes_url).await?;
+    Ok(json::show_full(&show, episodes))
 }
 
 pub async fn episode(session: &SpotifySession, id: &str) -> anyhow::Result<Value> {
@@ -162,6 +164,15 @@ pub async fn show_episodes(
     url: &PageUrl,
 ) -> anyhow::Result<Value> {
     let show = get_one::<Show>(session, &uri("show", id)).await?;
+    episode_page(session, &show, paging, url).await
+}
+
+async fn episode_page(
+    session: &SpotifySession,
+    show: &Show,
+    paging: Paging,
+    url: &PageUrl,
+) -> anyhow::Result<Value> {
     let uris: Vec<String> = show
         .episodes
         .iter()

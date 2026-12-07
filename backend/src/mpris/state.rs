@@ -198,7 +198,7 @@ impl Player {
         let new = new?;
         let jumped = new.position_ms.abs_diff(self.clock.at(new.timestamp_ms)) > SEEK_TOLERANCE_MS;
         self.clock = new;
-        jumped.then(|| Time::from_millis(new.position_ms))
+        jumped.then(|| time_from_millis(new.position_ms))
     }
 
     fn changes(&self, before: &Self) -> Vec<Property> {
@@ -251,7 +251,7 @@ impl Player {
         metadata.set_url(Some(item.uri.clone()));
         metadata.set_title(Some(item.title.clone()));
         if item.duration_ms > 0 {
-            metadata.set_length(Some(Time::from_millis(item.duration_ms)));
+            metadata.set_length(Some(time_from_millis(item.duration_ms)));
         }
         if !item.artists.is_empty() {
             metadata.set_artist(Some(item.artists.clone()));
@@ -318,9 +318,18 @@ pub fn shuffle_command(enabled: bool) -> Value {
     command("set_shuffle", json!({ "enabled": enabled }))
 }
 
-pub fn volume_command(volume: f64) -> Value {
+/// MPRIS time from Soloist milliseconds, saturated instead of overflowing.
+pub fn time_from_millis(ms: i64) -> Time {
+    Time::from_micros(ms.saturating_mul(1000))
+}
+
+/// `None` for a volume that is not a number.
+pub fn volume_command(volume: f64) -> Option<Value> {
+    if volume.is_nan() {
+        return None;
+    }
     let percent = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
-    command("set_volume", json!({ "volume": percent }))
+    Some(command("set_volume", json!({ "volume": percent })))
 }
 
 /// Soloist sets repeat with two switches; the one that turns off goes first.
@@ -623,10 +632,11 @@ mod tests {
         );
         assert_eq!(
             volume_command(0.5),
-            json!({ "type": "command", "command": "set_volume", "volume": 50 })
+            Some(json!({ "type": "command", "command": "set_volume", "volume": 50 }))
         );
-        assert_eq!(volume_command(7.0)["volume"], 100);
-        assert_eq!(volume_command(-1.0)["volume"], 0);
+        assert_eq!(volume_command(7.0).unwrap()["volume"], 100);
+        assert_eq!(volume_command(-1.0).unwrap()["volume"], 0);
+        assert_eq!(volume_command(f64::NAN), None, "NaN must not mute");
 
         let [first, second] = repeat_commands(LoopStatus::Track);
         assert_eq!(
@@ -691,5 +701,12 @@ mod tests {
             assert_eq!(open_command(refused), None, "{refused}");
         }
         assert_eq!(track_id("spotify:track:"), TrackId::NO_TRACK);
+    }
+
+    #[test]
+    fn an_out_of_range_time_saturates() {
+        assert_eq!(time_from_millis(1_500), Time::from_micros(1_500_000));
+        assert_eq!(time_from_millis(i64::MAX), Time::from_micros(i64::MAX));
+        assert_eq!(time_from_millis(i64::MIN), Time::from_micros(i64::MIN));
     }
 }

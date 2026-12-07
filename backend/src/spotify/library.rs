@@ -245,13 +245,7 @@ pub async fn followed_artists(
 ) -> anyhow::Result<Value> {
     let artists = entries(session, "artist").await?;
     let limit = query.paging(20).limit;
-    let start = query
-        .get("after")
-        .and_then(|after| {
-            let uri = json::uri("artist", after);
-            artists.iter().position(|entry| entry.uri == uri)
-        })
-        .map_or(0, |index| index + 1);
+    let start = cursor_start(&artists, query.get("after")).unwrap_or(artists.len());
     let window: Vec<String> = artists
         .iter()
         .skip(start)
@@ -275,6 +269,19 @@ pub async fn followed_artists(
         "cursors": { "after": after },
       }
     }))
+}
+
+/// Where the page after the `after` artist starts; `None` when that artist
+/// is no longer followed.
+fn cursor_start(artists: &[Entry], after: Option<&str>) -> Option<usize> {
+    let Some(after) = after else {
+        return Some(0);
+    };
+    let uri = json::uri("artist", after);
+    artists
+        .iter()
+        .position(|entry| entry.uri == uri)
+        .map(|index| index + 1)
 }
 
 fn uris_from(query: Query, body: Option<&Value>) -> Vec<String> {
@@ -402,5 +409,18 @@ mod tests {
             uris_from(Query::new(&query), Some(&body)),
             vec!["spotify:album:c"]
         );
+    }
+
+    #[test]
+    fn a_vanished_cursor_ends_the_followed_artists() {
+        let artists: Vec<Entry> = ["a", "b"]
+            .map(|id| Entry {
+                uri: json::uri("artist", id),
+                added_at: 0,
+            })
+            .into();
+        assert_eq!(cursor_start(&artists, None), Some(0));
+        assert_eq!(cursor_start(&artists, Some("a")), Some(1));
+        assert_eq!(cursor_start(&artists, Some("gone")), None);
     }
 }

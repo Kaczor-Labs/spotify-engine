@@ -120,7 +120,7 @@ A request that names a `device_id` goes straight to that device. Requests withou
 
 The login is stored per device under `--state-dir` (default `$XDG_STATE_HOME/spotify-engine`, else `~/.local/state/spotify-engine`), mode `0700`. Pair each machine once; do not copy this directory between machines.
 
-Search uses Spotify's `searchDesktop` query, which is addressed by a hash that Spotify changes every few months. Four hashes are built in. When all of them are retired, search answers `503`; put a newer hash in a file and pass it with `--hashes-file`:
+Search uses Spotify's `searchDesktop` query, which is addressed by a hash that Spotify changes every few months. A few hashes are built in. When all of them are retired, search answers `503`; put a newer hash in a file and pass it with `--hashes-file`:
 
 ```json
 {"searchDesktop":["<64 hex digits>"]}

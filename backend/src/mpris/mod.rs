@@ -232,10 +232,12 @@ impl PlayerInterface for Bridge {
         Ok(self.player().mpris_volume())
     }
     async fn set_volume(&self, volume: Volume) -> ZbusResult<()> {
-        self.send(state::volume_command(volume)).map_err(Into::into)
+        let command = state::volume_command(volume)
+            .ok_or_else(|| fdo::Error::InvalidArgs("the volume must be a number".into()))?;
+        self.send(command).map_err(Into::into)
     }
     async fn position(&self) -> fdo::Result<Time> {
-        Ok(Time::from_millis(self.player().position_ms(now_ms())))
+        Ok(state::time_from_millis(self.player().position_ms(now_ms())))
     }
     async fn minimum_rate(&self) -> fdo::Result<PlaybackRate> {
         Ok(1.0)
