@@ -4,6 +4,7 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 
 ## Unreleased
 
+- Remove the upstream Omarchy plugin with its scripts, tests, docs and workflows from `main`. They stay on the `upstream` branch.
 - Saturate out-of-range MPRIS positions and lengths instead of aborting the `mpris` bridge.
 - Reject a `NaN` MPRIS volume instead of muting.
 - Keep the stored login when Spotify sends no account type in time; only a non-Premium answer drops it.

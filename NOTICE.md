@@ -2,7 +2,7 @@
 
 ## Omarchy Spotify
 
-This repository is a fork of [stappmus/Omarchy-Spotify](https://github.com/stappmus/Omarchy-Spotify). The `upstream` branch holds the unmodified upstream source, and `main` adds this fork's changes on top. Both are distributed under the MIT License in `LICENSE`.
+This repository is a fork of [stappmus/Omarchy-Spotify](https://github.com/stappmus/Omarchy-Spotify). The `upstream` branch holds the unmodified upstream source, and `main` holds this fork's version of its backend crate. Both are distributed under the MIT License in `LICENSE`.
 
 Copyright (c) 2026 Omarchy Spotify contributors
 
