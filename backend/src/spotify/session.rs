@@ -32,11 +32,12 @@ pub struct SessionConfig {
     pub device_name: String,
 }
 
-/// A device name Spotify accepts: 1 to 64 printable characters.
+/// A device name this engine passes on: 1 to 64 bytes with no control
+/// character, so fewer characters when they are not ASCII.
 pub fn valid_device_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-        anyhow::bail!("the device name must contain 1 to 64 printable characters");
+        anyhow::bail!("the device name must be 1 to 64 bytes long with no control character");
     }
     Ok(name.to_string())
 }
