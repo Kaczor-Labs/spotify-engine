@@ -183,7 +183,14 @@ fn local_track(uri: &str) -> Value {
             .map(|part| decode(part))
             .unwrap_or_default()
     };
-    let seconds: i64 = part(5).parse().unwrap_or(0);
+    // A length that is negative, unreadable or too large to count in
+    // milliseconds is unknown, which the Web API writes as 0.
+    let duration_ms = part(5)
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .filter(|duration_ms| *duration_ms >= 0)
+        .unwrap_or(0);
     json!({
       "id": null,
       "uri": uri,
@@ -191,7 +198,7 @@ fn local_track(uri: &str) -> Value {
       "name": part(4),
       "artists": [{ "name": part(2), "external_urls": {} }],
       "album": { "name": part(3), "artists": [], "images": [], "external_urls": {} },
-      "duration_ms": seconds * 1000,
+      "duration_ms": duration_ms,
       "disc_number": 0,
       "track_number": 0,
       "explicit": false,
@@ -640,6 +647,33 @@ mod tests {
         })
         .unwrap();
         assert!(parsed.is_local);
+    }
+
+    #[test]
+    fn a_hostile_local_uri_still_becomes_a_track() {
+        let duration = |uri: &str| local_track(uri)["duration_ms"].clone();
+        assert_eq!(
+            duration("spotify:local:a:b:c:9223372036854775"),
+            9_223_372_036_854_775_000i64
+        );
+        for unknown in [
+            "spotify:local:a:b:c:9223372036854776",
+            "spotify:local:a:b:c:9223372036854775807",
+            "spotify:local:a:b:c:99999999999999999999",
+            "spotify:local:a:b:c:-5",
+            "spotify:local:a:b:c:-9223372036854775808",
+            "spotify:local:a:b:c:1.5",
+            "spotify:local:a:b:c:",
+            "spotify:local:a:b:c",
+            "spotify:local",
+            "",
+        ] {
+            assert_eq!(duration(unknown), 0, "{unknown:?}");
+        }
+        let broken = local_track("spotify:local:%FF:%ZZ:%:1");
+        assert_eq!(broken["artists"][0]["name"], "\u{fffd}");
+        assert_eq!(broken["album"]["name"], "%ZZ");
+        assert_eq!(broken["name"], "%");
     }
 
     #[test]
