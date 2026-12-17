@@ -71,6 +71,18 @@ impl SpotifySession {
         &self.caches
     }
 
+    /// A session that never connected, for tests that must not reach Spotify.
+    #[cfg(test)]
+    pub fn unconnected() -> Self {
+        Self {
+            session: Session::new(librespot_core::config::SessionConfig::default(), None),
+            http: super::test_http(),
+            device_name: DEFAULT_DEVICE_NAME.into(),
+            observer: tokio::sync::OnceCell::new(),
+            caches: Caches::default(),
+        }
+    }
+
     /// The connect-state observer, registered on first use.
     pub async fn observer(&self) -> Result<Arc<Observer>> {
         self.observer
@@ -111,6 +123,57 @@ async fn recycle_on_failure<T>(
     drop(retire);
     session.dealer().close().await;
     started
+}
+
+/// Runs `connect` and shuts `session` down unless it returns `Ok(None)`, the
+/// session to keep. A failure, a refusal or a cancelled connect leaves no
+/// librespot session running.
+async fn shut_down_unless_kept(
+    session: &Session,
+    connect: impl Future<Output = Result<Option<Connected>>>,
+) -> Result<Option<Connected>> {
+    let mut close = OnDrop(Some(|| session.shutdown()));
+    let outcome = connect.await;
+    if matches!(outcome, Ok(None)) {
+        close.disarm();
+    }
+    outcome
+}
+
+/// Logs `session` in and checks the account. `None` means the session may
+/// stay; the refusal otherwise. `held` keeps the pending login until it is
+/// decided.
+async fn log_in(
+    session: &Session,
+    store: &CredentialStore,
+    held: &mut OnDrop<impl FnOnce()>,
+    credentials: Credentials,
+    fresh_login: bool,
+) -> Result<Option<Connected>> {
+    tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
+        .await
+        .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
+    if fresh_login {
+        // An unverified new login must never be promoted by a dropped connect.
+        held.disarm();
+    }
+
+    let started = Instant::now();
+    while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let account_type = session.get_user_attribute("type");
+    if let Some(refused) = account_check(account_type.as_deref())? {
+        warn!(
+            "Spotify session refused: the account is not Premium ({})",
+            account_type.as_deref().unwrap_or("unknown")
+        );
+        held.disarm();
+        return Ok(Some(refused));
+    }
+    store.keep()?;
+    held.disarm();
+    Ok(None)
 }
 
 /// Ends a session for good. The dealer's reconnect loop holds the session, so
@@ -322,32 +385,10 @@ impl Sessions {
             Some(Cache::new(Some(&store.pending), None, None, None)?),
         );
         let mut held = store.hold()?;
-        tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
-            .await
-            .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
-        if fresh_login {
-            // An unverified new login must never be promoted by a dropped connect.
-            held.disarm();
-        }
-
-        let started = Instant::now();
-        while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let account_type = session.get_user_attribute("type");
-        let refused = account_check(account_type.as_deref()).inspect_err(|_| session.shutdown())?;
-        if let Some(refused) = refused {
-            warn!(
-                "Spotify session refused: the account is not Premium ({})",
-                account_type.as_deref().unwrap_or("unknown")
-            );
-            session.shutdown();
-            held.disarm();
+        let login = log_in(&session, store, &mut held, credentials, fresh_login);
+        if let Some(refused) = shut_down_unless_kept(&session, login).await? {
             return Ok(refused);
         }
-        store.keep()?;
-        held.disarm();
         info!("Spotify session connected ({})", session.country());
         Ok(Connected::Session(Arc::new(SpotifySession {
             session,
@@ -474,6 +515,34 @@ mod tests {
             install(&mut slot, Ok(Connected::NoLogin)).err(),
             Some(Unavailable::NoLogin)
         );
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_fails_or_is_cancelled_leaves_no_session_running() {
+        let new = || Session::new(librespot_core::config::SessionConfig::default(), None);
+        let session = new();
+        let kept = shut_down_unless_kept(&session, async { Ok(None) }).await;
+        assert!(kept.unwrap().is_none());
+        assert!(!session.is_invalid(), "a kept session stays");
+
+        let session = new();
+        let failed = shut_down_unless_kept(&session, async { Err(anyhow!("keep failed")) });
+        assert!(failed.await.is_err());
+        assert!(session.is_invalid());
+
+        let session = new();
+        let refused = shut_down_unless_kept(&session, async { Ok(Some(Connected::NotPremium)) });
+        assert!(matches!(refused.await, Ok(Some(Connected::NotPremium))));
+        assert!(session.is_invalid());
+
+        let session = new();
+        let mut waiting = Box::pin(shut_down_unless_kept(
+            &session,
+            std::future::pending::<Result<Option<Connected>>>(),
+        ));
+        assert!(futures::FutureExt::now_or_never(waiting.as_mut()).is_none());
+        drop(waiting);
+        assert!(session.is_invalid(), "a cancelled connect shuts it down");
     }
 
     #[tokio::test]

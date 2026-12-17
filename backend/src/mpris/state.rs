@@ -1,7 +1,7 @@
 //! Soloist WebSocket events as MPRIS2 state, and MPRIS2 calls as Soloist
 //! commands. No I/O happens here, and the caller passes in the time.
 use crate::platform::PlaybackClock;
-use crate::spotify::json::{Uri, cover_size};
+use crate::uri::{Uri, cover_size};
 use mpris_server::{LoopStatus, Metadata, PlaybackStatus, Property, Time, TrackId};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
@@ -144,7 +144,19 @@ impl Player {
                 self.options(&event["options"]);
                 update.seeked = self.move_to(anchor(&event["position"]));
             }
-            "track_changed" => self.item = item(&event["item"]),
+            "track_changed" => {
+                let new = item(&event["item"]);
+                // Another track starts at its beginning; the last track's
+                // position must not carry over until Soloist syncs one.
+                if new.as_ref().map(|item| &item.uri) != self.item.as_ref().map(|item| &item.uri) {
+                    self.clock = PlaybackClock {
+                        position_ms: 0,
+                        timestamp_ms: now_ms,
+                        speed: self.clock.speed,
+                    };
+                }
+                self.item = new;
+            }
             "playback_changed" => {
                 self.status = status(&event["status"]);
                 // Soloist may sync the position later; until then it must not run on
@@ -211,6 +223,8 @@ impl Player {
         }
         if self.item != before.item {
             changed.push(Property::Metadata(self.metadata()));
+        }
+        if self.can_seek() != before.can_seek() {
             changed.push(Property::CanSeek(self.can_seek()));
         }
         if self.volume != before.volume {
@@ -523,7 +537,11 @@ mod tests {
           "type": "track_changed",
           "item": { "uri": "spotify:episode:abc", "decorations": { "identity": { "name": "Talk" } } },
         }), NOW);
-        assert_eq!(track.properties.len(), 2, "metadata and CanSeek");
+        assert_eq!(
+            track.properties.len(),
+            1,
+            "only metadata: a track follows a track, so CanSeek stays"
+        );
         assert_eq!(player.metadata().title(), Some("Talk"));
         assert_eq!(player.metadata().length(), None);
 
@@ -539,6 +557,29 @@ mod tests {
                 "{ignored}"
             );
         }
+    }
+
+    #[test]
+    fn a_new_track_starts_at_its_beginning() {
+        let mut player = playing();
+        assert_eq!(player.position_ms(NOW + 10_000), 55_000);
+        let next = json!({
+          "type": "track_changed",
+          "item": {
+            "uri": "spotify:track:next",
+            "decorations": { "playback": { "duration_ms": 300000 } },
+          },
+        });
+        player.apply_at(&next, NOW + 10_000);
+        assert_eq!(player.position_ms(NOW + 10_000), 0);
+        assert_eq!(player.position_ms(NOW + 12_000), 2_000, "and runs on");
+
+        player.apply_at(&next, NOW + 20_000);
+        assert_eq!(
+            player.position_ms(NOW + 20_000),
+            10_000,
+            "the same track again keeps its position"
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! The user's library from collection v2: liked songs, saved albums and shows,
 //! followed artists.
 
-use super::api::{PageUrl, Paging, Query, api_error, upstream_error};
-use super::collection::CollectionItem;
+use super::api::{PageUrl, Paging, Query, SpotifyApiError, api_error};
+use super::collection::{CollectionItem, PageResponse};
 use super::json::{self, Uri};
 use super::metadata::{get_many, hydrate};
 use super::playlists;
@@ -55,26 +55,41 @@ struct CachedSet {
     fetched: Instant,
 }
 
-/// The collection sets read in this session, by set name.
-#[derive(Default)]
-pub struct Cache(Mutex<HashMap<&'static str, CachedSet>>);
+type Slot = Mutex<Option<CachedSet>>;
 
-/// The set's items, newest first.
-async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<Vec<Entry>> {
-    let mut cache = session.caches().library.0.lock().await;
-    if let Some(cached) = cache.get(set) {
-        if cached.fetched.elapsed() < CACHE_TTL {
-            return Ok(cached.entries.clone());
+/// The collection sets read in this session. Each set has its own lock, so a
+/// long read of the liked songs does not hold up the other sets.
+#[derive(Default)]
+pub struct Cache {
+    collection: Slot,
+    artist: Slot,
+    show: Slot,
+    listenlater: Slot,
+}
+
+impl Cache {
+    fn slot(&self, set: &str) -> Option<&Slot> {
+        match set {
+            "collection" => Some(&self.collection),
+            "artist" => Some(&self.artist),
+            "show" => Some(&self.show),
+            "listenlater" => Some(&self.listenlater),
+            _ => None,
         }
     }
+}
+
+/// Reads a set page by page. The flag says whether the last page was reached;
+/// a set still going after [`MAX_PAGES`] is cut off there.
+async fn read_pages<F, Fut>(mut page: F) -> anyhow::Result<(Vec<Entry>, bool)>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<PageResponse, SpotifyApiError>>,
+{
     let mut entries = Vec::new();
     let mut token = String::new();
     for _ in 0..MAX_PAGES {
-        let page = session
-            .api()
-            .collection_page(set, &token, PAGE_SIZE)
-            .await
-            .map_err(upstream_error)?;
+        let page = page(token).await?;
         entries.extend(
             page.items
                 .iter()
@@ -85,18 +100,39 @@ async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<
                 }),
         );
         if page.next_page_token.is_empty() {
-            break;
+            return Ok((entries, true));
         }
         token = page.next_page_token;
     }
+    Ok((entries, false))
+}
+
+/// The set's items, newest first. A set cut off at [`MAX_PAGES`] is not
+/// cached, so it never stands in for the whole set.
+async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<Vec<Entry>> {
+    let slot = session.caches().library.slot(set);
+    let mut cache = match slot {
+        Some(slot) => Some(slot.lock().await),
+        None => None,
+    };
+    if let Some(cached) = cache.as_deref().and_then(Option::as_ref) {
+        if cached.fetched.elapsed() < CACHE_TTL {
+            return Ok(cached.entries.clone());
+        }
+    }
+    let api = &session.api();
+    let (mut entries, complete) =
+        read_pages(|token| async move { api.collection_page(set, &token, PAGE_SIZE).await })
+            .await?;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.added_at));
-    cache.insert(
-        set,
-        CachedSet {
+    if !complete {
+        log::warn!("the {set} set is longer than {MAX_PAGES} pages; it is not cached");
+    } else if let Some(cache) = cache.as_deref_mut() {
+        *cache = Some(CachedSet {
             entries: entries.clone(),
             fetched: Instant::now(),
-        },
-    );
+        });
+    }
     Ok(entries)
 }
 
@@ -107,21 +143,29 @@ async fn apply_to_cache(
     removed: bool,
     now: i64,
 ) {
-    let mut cache = session.caches().library.0.lock().await;
-    let Some(cached) = cache.get_mut(set) else {
+    let Some(slot) = session.caches().library.slot(set) else {
+        return;
+    };
+    let mut cache = slot.lock().await;
+    let Some(cached) = cache.as_mut() else {
         return;
     };
     cached.entries.retain(|entry| !uris.contains(&entry.uri));
     if !removed {
-        for uri in uris.iter().rev() {
-            cached.entries.insert(
-                0,
-                Entry {
-                    uri: uri.clone(),
-                    added_at: now,
-                },
-            );
+        // A uri named twice in one write is saved once.
+        let mut added: Vec<&String> = Vec::new();
+        for uri in uris {
+            if !added.contains(&uri) {
+                added.push(uri);
+            }
         }
+        cached.entries.splice(
+            0..0,
+            added.into_iter().map(|uri| Entry {
+                uri: uri.clone(),
+                added_at: now,
+            }),
+        );
     }
 }
 
@@ -327,11 +371,7 @@ pub async fn contains(session: &SpotifySession, query: Query<'_>) -> anyhow::Res
     }
     for (set, indexes) in by_set {
         let set_uris: Vec<&str> = indexes.iter().map(|&index| uris[index].as_str()).collect();
-        let answers = session
-            .api()
-            .collection_contains(set, &set_uris)
-            .await
-            .map_err(upstream_error)?;
+        let answers = session.api().collection_contains(set, &set_uris).await?;
         for (index, answer) in indexes.into_iter().zip(answers) {
             found[index] = answer;
         }
@@ -380,11 +420,7 @@ pub async fn write(
                 is_removed: removed,
             })
             .collect();
-        session
-            .api()
-            .write_collection(set, items)
-            .await
-            .map_err(upstream_error)?;
+        session.api().write_collection(set, items).await?;
         apply_to_cache(session, set, &set_uris, removed, now).await;
     }
     for uri in playlist_uris {
@@ -449,6 +485,88 @@ mod tests {
             uris_from(Query::new(&query), Some(&body)),
             vec!["spotify:album:c"]
         );
+    }
+
+    fn page(uris: &[&str], next: &str) -> PageResponse {
+        PageResponse {
+            items: uris
+                .iter()
+                .map(|uri| CollectionItem {
+                    uri: uri.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            next_page_token: next.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_cut_off_at_the_page_limit_is_not_complete() {
+        let (entries, complete) = read_pages(|_| async { Ok(page(&["spotify:track:a"], "more")) })
+            .await
+            .unwrap();
+        assert!(!complete);
+        assert_eq!(entries.len(), MAX_PAGES);
+
+        let (entries, complete) = read_pages(|token| async move {
+            Ok(if token.is_empty() {
+                page(&["spotify:track:a"], "next")
+            } else {
+                page(&["spotify:track:b"], "")
+            })
+        })
+        .await
+        .unwrap();
+        assert!(complete);
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_long_read_of_one_set_does_not_hold_up_another() {
+        let session = SpotifySession::unconnected();
+        let _reading = session
+            .caches()
+            .library
+            .slot("collection")
+            .unwrap()
+            .lock()
+            .await;
+        let other =
+            tokio::time::timeout(Duration::from_secs(10), entries(&session, "artist")).await;
+        assert!(other.is_ok(), "the artist read waited on the liked songs");
+    }
+
+    #[tokio::test]
+    async fn a_uri_saved_twice_in_one_write_is_cached_once() {
+        let session = SpotifySession::unconnected();
+        *session
+            .caches()
+            .library
+            .slot("collection")
+            .unwrap()
+            .lock()
+            .await = Some(CachedSet {
+            entries: Vec::new(),
+            fetched: Instant::now(),
+        });
+        let twice = ["spotify:track:a".to_string(), "spotify:track:a".to_string()];
+        apply_to_cache(&session, "collection", &twice, false, 7).await;
+        let cache = session
+            .caches()
+            .library
+            .slot("collection")
+            .unwrap()
+            .lock()
+            .await;
+        let uris: Vec<&str> = cache
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .map(|entry| entry.uri.as_str())
+            .collect();
+        assert_eq!(uris, ["spotify:track:a"]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 // Adapted from spotatui, MIT. See THIRD_PARTY_NOTICES.md. Maintained in this repository.
 //! Catalogue metadata from extended-metadata, many items per request, cached.
 
-use super::api::{api_error, upstream_error};
+use super::api::api_error;
 use super::json::{self, Uri};
 use super::session::SpotifySession;
 use librespot_core::SpotifyUri;
@@ -166,11 +166,7 @@ async fn fetch_batch<T: Kind>(
             .collect(),
         ..Default::default()
     };
-    let response = session
-        .api()
-        .extended_metadata(request)
-        .await
-        .map_err(upstream_error)?;
+    let response = session.api().extended_metadata(request).await?;
 
     let mut items = Vec::new();
     for array in response.extended_metadata {

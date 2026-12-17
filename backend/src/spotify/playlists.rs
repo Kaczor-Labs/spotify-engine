@@ -1,7 +1,7 @@
 // Adapted from spotatui, MIT. See THIRD_PARTY_NOTICES.md. Maintained in this repository.
 //! Playlists from playlist/v2: the user's list, contents and edits.
 
-use super::api::{PageUrl, Paging, Query, api_error, upstream_error};
+use super::api::{PageUrl, Paging, Query, api_error};
 use super::json::{self, Uri};
 use super::metadata;
 use super::session::SpotifySession;
@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use librespot_core::SpotifyId;
 use librespot_protocol::playlist4_external::{
     Add, ChangeInfo, Delta, Item, ItemAttributes, ListAttributes, ListAttributesPartialState,
-    ListChanges, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
+    ListChanges, MetaItem, Op, Rem, SelectedListContent, UpdateListAttributes, op::Kind,
 };
 use protobuf::MessageField;
 use reqwest::StatusCode;
@@ -38,11 +38,7 @@ async fn rootlist(session: &SpotifySession, fresh: bool) -> anyhow::Result<Selec
             return Ok(content.clone());
         }
     }
-    let content = session
-        .api()
-        .rootlist(WHOLE_LIST)
-        .await
-        .map_err(upstream_error)?;
+    let content = session.api().rootlist(WHOLE_LIST).await?;
     *cache = Some((content.clone(), Instant::now()));
     Ok(content)
 }
@@ -51,15 +47,39 @@ async fn forget_rootlist(session: &SpotifySession) {
     *session.caches().rootlist.0.lock().await = None;
 }
 
-/// Playlist uris in the user's list, in sidebar order, without folder markers.
-pub async fn listed_uris(session: &SpotifySession) -> anyhow::Result<Vec<String>> {
-    let content = rootlist(session, false).await?;
-    Ok(content
-        .contents
+/// The playlists of the user's list, in sidebar order: their ids and what
+/// the list says of each. Folder markers and playlists the list reports as
+/// failed (status 400 or more) are left out, so every reader sees the same set.
+fn listed_playlists(content: &SelectedListContent) -> Vec<(&str, Option<&MetaItem>)> {
+    let contents = &content.contents;
+    contents
         .items
         .iter()
-        .map(|item| item.uri().to_string())
-        .filter(|uri| uri.starts_with("spotify:playlist:"))
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let Some(Uri {
+                kind: "playlist",
+                id,
+            }) = Uri::parse(item.uri())
+            else {
+                return None;
+            };
+            let meta = contents.meta_items.get(index);
+            if meta.is_some_and(|meta| meta.status_code() >= 400) {
+                return None;
+            }
+            Some((id, meta))
+        })
+        .collect()
+}
+
+/// Playlist uris in the user's list, in sidebar order, as `me/playlists`
+/// lists them.
+pub async fn listed_uris(session: &SpotifySession) -> anyhow::Result<Vec<String>> {
+    let content = rootlist(session, false).await?;
+    Ok(listed_playlists(&content)
+        .into_iter()
+        .map(|(id, _)| json::uri("playlist", id))
         .collect())
 }
 
@@ -109,30 +129,17 @@ pub async fn user_playlists(
     url: &PageUrl,
 ) -> anyhow::Result<Value> {
     let content = rootlist(session, false).await?;
-    let contents = &content.contents;
-    let playlists: Vec<Value> = contents
-        .items
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let Some(Uri {
-                kind: "playlist",
+    let playlists: Vec<Value> = listed_playlists(&content)
+        .into_iter()
+        .map(|(id, meta)| match meta {
+            Some(meta) => simplified_playlist(
                 id,
-            }) = Uri::parse(item.uri())
-            else {
-                return None;
-            };
-            match contents.meta_items.get(index) {
-                Some(meta) if meta.status_code() >= 400 => None,
-                Some(meta) => Some(simplified_playlist(
-                    id,
-                    &meta.attributes,
-                    meta.length(),
-                    meta.owner_username(),
-                    meta.revision(),
-                )),
-                None => Some(simplified_playlist(id, &ListAttributes::new(), 0, "", &[])),
-            }
+                &meta.attributes,
+                meta.length(),
+                meta.owner_username(),
+                meta.revision(),
+            ),
+            None => simplified_playlist(id, &ListAttributes::new(), 0, "", &[]),
         })
         .collect();
     Ok(json::page(
@@ -154,7 +161,7 @@ async fn fetch_playlist(
         .api()
         .playlist(&playlist_id(id)?, from, length)
         .await
-        .map_err(upstream_error)
+        .map_err(Into::into)
 }
 
 /// `GET playlists/{id}`.
@@ -204,7 +211,9 @@ fn local_track(uri: &str) -> Value {
       "track_number": 0,
       "explicit": false,
       "is_local": true,
+      "external_ids": {},
       "external_urls": {},
+      "popularity": 0,
     })
 }
 
@@ -341,17 +350,27 @@ fn playlist_id(id: &str) -> anyhow::Result<SpotifyId> {
         .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid playlist id"))
 }
 
+/// Sends an edit and returns the playlist's new revision. The user's list
+/// holds each playlist's name, length and revision, so it is read again
+/// next time, even after a failed or timed-out edit that may have landed.
+async fn edit(
+    session: &SpotifySession,
+    id: &str,
+    changes: &ListChanges,
+) -> anyhow::Result<Vec<u8>> {
+    let id = playlist_id(id)?;
+    let reply = session.api().post_playlist_changes(&id, changes).await;
+    forget_rootlist(session).await;
+    Ok(reply?.revision().to_vec())
+}
+
 async fn post_changes(
     session: &SpotifySession,
     id: &str,
     changes: &ListChanges,
 ) -> anyhow::Result<Value> {
-    let reply = session
-        .api()
-        .post_playlist_changes(&playlist_id(id)?, changes)
-        .await
-        .map_err(upstream_error)?;
-    Ok(json!({ "snapshot_id": hex::encode(reply.revision()) }))
+    let revision = edit(session, id, changes).await?;
+    Ok(json!({ "snapshot_id": hex::encode(revision) }))
 }
 
 fn reorder_op(body: &Value, total: i32) -> anyhow::Result<Op> {
@@ -543,17 +562,32 @@ pub async fn create(session: &SpotifySession, body: Option<&Value>) -> anyhow::R
         NEW_PLAYLIST_REVISION,
         vec![rename_op(Some(name), description)],
     );
-    post_changes(session, &id, &changes).await?;
+    let revision = edit(session, &id, &changes).await?;
     add_to_rootlist(session, &json::uri("playlist", &id), Some(public)).await?;
+    Ok(created_playlist(
+        &id,
+        name,
+        description,
+        &session.username(),
+        &revision,
+    ))
+}
+
+/// The answer to `POST me/playlists`: what was sent, at the revision Spotify
+/// gave back.
+fn created_playlist(
+    id: &str,
+    name: &str,
+    description: Option<&str>,
+    owner: &str,
+    revision: &[u8],
+) -> Value {
     let mut attributes = ListAttributes::new();
     attributes.set_name(name.to_string());
-    Ok(simplified_playlist(
-        &id,
-        &attributes,
-        0,
-        &session.username(),
-        &[],
-    ))
+    if let Some(description) = description {
+        attributes.set_description(description.to_string());
+    }
+    simplified_playlist(id, &attributes, 0, owner, revision)
 }
 
 async fn add_to_rootlist(
@@ -567,11 +601,7 @@ async fn add_to_rootlist(
         current.revision(),
         vec![add_op(vec![item(uri, true, public)], Some(0))],
     );
-    session
-        .api()
-        .post_rootlist_changes(&changes)
-        .await
-        .map_err(upstream_error)?;
+    session.api().post_rootlist_changes(&changes).await?;
     forget_rootlist(session).await;
     Ok(())
 }
@@ -597,11 +627,7 @@ pub async fn unlist(session: &SpotifySession, uri: &str) -> anyhow::Result<()> {
         current.revision(),
         vec![remove_op(index as i32, uri)],
     );
-    session
-        .api()
-        .post_rootlist_changes(&changes)
-        .await
-        .map_err(upstream_error)?;
+    session.api().post_rootlist_changes(&changes).await?;
     forget_rootlist(session).await;
     Ok(())
 }
@@ -609,6 +635,59 @@ pub async fn unlist(session: &SpotifySession, uri: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn listed(items: &[(&str, Option<i32>)]) -> SelectedListContent {
+        let mut content = SelectedListContent::new();
+        for (uri, status) in items {
+            let mut item = Item::new();
+            item.set_uri(uri.to_string());
+            content.contents.mut_or_insert_default().items.push(item);
+            if let Some(status) = status {
+                let mut meta = MetaItem::new();
+                meta.set_status_code(*status);
+                content
+                    .contents
+                    .mut_or_insert_default()
+                    .meta_items
+                    .push(meta);
+            }
+        }
+        content
+    }
+
+    #[test]
+    fn a_playlist_the_list_reports_as_failed_is_not_listed_anywhere() {
+        let content = listed(&[
+            ("spotify:playlist:a", Some(200)),
+            ("spotify:playlist:gone", Some(404)),
+            ("spotify:start-group:f:Folder", Some(200)),
+            ("spotify:playlist:b", None),
+        ]);
+        let ids: Vec<&str> = listed_playlists(&content)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_new_playlist_answers_with_its_description_and_revision() {
+        let created = created_playlist("x", "Mix", Some("For runs"), "me", &[1, 2]);
+        assert_eq!(created["description"], "For runs");
+        assert_eq!(created["snapshot_id"], "0102");
+        assert_eq!(created["name"], "Mix");
+    }
+
+    #[tokio::test]
+    async fn a_playlist_edit_forgets_the_users_list_even_when_it_fails() {
+        let session = SpotifySession::unconnected();
+        *session.caches().rootlist.0.lock().await =
+            Some((SelectedListContent::new(), Instant::now()));
+        let changes = ListChanges::new();
+        let sent = edit(&session, "37i9dQZF1DXcBWIGoYBM5M", &changes).await;
+        assert!(sent.is_err(), "an unconnected session reaches nobody");
+        assert!(session.caches().rootlist.0.lock().await.is_none());
+    }
 
     #[test]
     fn removals_run_from_the_last_position() {
@@ -657,12 +736,7 @@ mod tests {
         assert_eq!(track["name"], "My Song!");
         assert_eq!(track["artists"][0]["name"], "Some Artist");
         assert_eq!(track["duration_ms"], 215_000);
-        let parsed: rspotify_model::FullTrack = serde_json::from_value({
-            let mut value = track;
-            value["external_ids"] = json!({});
-            value
-        })
-        .unwrap();
+        let parsed: rspotify_model::FullTrack = serde_json::from_value(track).unwrap();
         assert!(parsed.is_local);
     }
 

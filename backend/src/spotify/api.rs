@@ -27,20 +27,6 @@ pub fn api_error(status: StatusCode, body: impl Into<String>) -> anyhow::Error {
     .into()
 }
 
-/// The Web API status for a failed native call.
-pub fn upstream_error(error: librespot_core::Error) -> anyhow::Error {
-    use librespot_core::error::ErrorKind;
-    let status = match error.kind {
-        ErrorKind::NotFound => StatusCode::NOT_FOUND,
-        ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
-        ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
-        ErrorKind::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
-        ErrorKind::InvalidArgument | ErrorKind::FailedPrecondition => StatusCode::BAD_REQUEST,
-        _ => StatusCode::SERVICE_UNAVAILABLE,
-    };
-    api_error(status, error.to_string())
-}
-
 /// The most items one page holds, whatever the request asks for. One request
 /// must not make the engine look up a whole library.
 const MAX_PAGE_SIZE: usize = 100;

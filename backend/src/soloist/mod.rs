@@ -285,11 +285,11 @@ impl Installer<'_> {
     async fn renew(
         &self,
         lock: &StoreLock<'_>,
+        staging: &Path,
         source: &ReleaseSource<'_>,
         current: Option<&Local>,
         trial: &Trial,
     ) -> Result<Option<Local>> {
-        let staging = self.store.staging();
         let packed = staging.join("archive.tar.gz");
         let mut known = trial.bad_etags();
         known.extend(current.and_then(|local| local.meta.etag.as_deref()));
@@ -321,7 +321,6 @@ impl Installer<'_> {
             &tree,
             archive::MAX_EXPANDED_BYTES,
         )?;
-        std::fs::remove_file(&packed)?;
         let binary = tree.join(store::BINARY);
         if !std::fs::symlink_metadata(&binary).is_ok_and(|found| found.is_file()) {
             bail!("the archive holds no soloist executable");
@@ -385,7 +384,7 @@ impl Installer<'_> {
     /// which opens the crash watch that `exited` closes.
     pub async fn ensure(&self, source: &ReleaseSource<'_>, launch: bool) -> Result<Report> {
         let lock = self.store.lock()?;
-        lock.clear_staging()?;
+        let staging = lock.staging()?;
         let mut trial = self.store.trial();
         let mut action = Action::None;
         let mut detail = None;
@@ -396,7 +395,10 @@ impl Installer<'_> {
         if !healthy {
             let had_build = self.store.pointer(CURRENT).is_some();
             let valid = current.as_ref().ok().and_then(Option::as_ref);
-            match self.renew(&lock, source, valid, &trial).await {
+            match self
+                .renew(&lock, staging.path(), source, valid, &trial)
+                .await
+            {
                 Ok(Some(installed)) => {
                     action = if had_build {
                         Action::Renewed
@@ -418,7 +420,7 @@ impl Installer<'_> {
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(self.store.staging());
+        drop(staging);
         let installed = lock.prune();
         if launch {
             if let Some(local) = self.usable(&current) {
@@ -436,17 +438,12 @@ impl Installer<'_> {
     pub fn exited(&self, status: &str) -> Result<ExitReport> {
         let lock = self.store.lock()?;
         let mut trial = self.store.trial();
-        let launched = trial.launched_build.clone();
-        let verdict = trial.exited(trial::is_crash(status), self.now);
+        let (verdict, build) = trial.exited(trial::is_crash(status), self.now, |id| {
+            self.store.meta(id).and_then(|meta| meta.etag)
+        });
         let mut rolled_back = false;
-        if let (Verdict::Bad, Some(bad)) = (verdict, &launched) {
-            let etag = self.store.meta(bad).and_then(|meta| meta.etag);
-            if let Some(record) = trial.builds.get_mut(bad) {
-                record.etag = etag;
-            }
-            if self.store.pointer(CURRENT).as_ref() == Some(bad) {
-                rolled_back = self.fall_back(&lock, &trial)?.is_some();
-            }
+        if verdict == Verdict::Bad && build.is_some() && self.store.pointer(CURRENT) == build {
+            rolled_back = self.fall_back(&lock, &trial)?.is_some();
         }
         lock.save_trial(&trial)?;
         Ok(ExitReport {

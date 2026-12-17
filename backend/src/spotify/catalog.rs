@@ -1,7 +1,7 @@
 // Adapted from spotatui, MIT. See THIRD_PARTY_NOTICES.md. Maintained in this repository.
 //! Catalogue reads: tracks, albums, artists, shows and recommendations.
 
-use super::api::{PageUrl, Paging, Query, api_error, upstream_error};
+use super::api::{PageUrl, Paging, Query, api_error};
 use super::json::{self, uri};
 use super::metadata::{get_many, get_one, hydrate};
 use super::session::SpotifySession;
@@ -218,11 +218,7 @@ fn station_track_uris(station: &Value) -> Vec<String> {
 pub async fn recommendations(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
     let seed =
         recommendation_seed(query).ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "No seed"))?;
-    let station = session
-        .api()
-        .station(&seed, RECOMMENDATION_COUNT)
-        .await
-        .map_err(upstream_error)?;
+    let station = session.api().station(&seed, RECOMMENDATION_COUNT).await?;
     let uris = station_track_uris(&station);
     Ok(json!({ "tracks": hydrate(session, &uris, json::track_simplified).await? }))
 }

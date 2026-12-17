@@ -1,5 +1,6 @@
 //! Native protocol operations, implemented here on the existing librespot session.
 //! Writes are sent once. Retrying a timed-out playlist edit can duplicate tracks.
+use super::api::SpotifyApiError;
 use super::collection::{
     CollectionItem, ContainsRequest, ContainsResponse, PageRequest, PageResponse, WriteRequest,
 };
@@ -86,9 +87,39 @@ where
     }
 }
 
+/// A failed native call as the host sees it. A status Spotify answered stays
+/// as it is, so a 412 reaches the host as a 412; any other failure gets the
+/// status its kind stands for.
+impl From<Error> for SpotifyApiError {
+    fn from(error: Error) -> Self {
+        use librespot_core::error::ErrorKind;
+        let status = answered_status(&error)
+            .and_then(|code| StatusCode::from_u16(code).ok())
+            .unwrap_or(match error.kind {
+                ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+                ErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
+                ErrorKind::ResourceExhausted => StatusCode::TOO_MANY_REQUESTS,
+                ErrorKind::InvalidArgument => StatusCode::BAD_REQUEST,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            });
+        Self {
+            status,
+            body: error.to_string(),
+        }
+    }
+}
+
+/// What a native call gives: the answer, or the refusal with its status.
+type Answer<T> = Result<T, SpotifyApiError>;
+
 /// An answer that does not parse is a failed upstream call, not a bad request.
-fn unreadable<E>(_: E) -> Error {
-    Error::unavailable("Spotify sent an unreadable answer")
+fn unreadable<E>(_: E) -> SpotifyApiError {
+    Error::unavailable("Spotify sent an unreadable answer").into()
+}
+
+fn decode<M: ProstMessage + Default>(bytes: Bytes) -> Answer<M> {
+    M::decode(bytes).map_err(unreadable)
 }
 
 pub struct NativeApi {
@@ -179,7 +210,7 @@ impl NativeApi {
     }
 
     /// The user's playlist list, folders included.
-    pub async fn rootlist(&self, length: usize) -> Result<SelectedListContent, Error> {
+    pub async fn rootlist(&self, length: usize) -> Answer<SelectedListContent> {
         let bytes = retry_read(|| self.core.get_rootlist(0, Some(length))).await?;
         SelectedListContent::parse_from_bytes(&bytes).map_err(unreadable)
     }
@@ -191,7 +222,7 @@ impl NativeApi {
         id: &SpotifyId,
         from: usize,
         length: usize,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Answer<SelectedListContent> {
         let path = format!(
             "/playlist/v2/playlist/{}?decorate=revision,attributes,length,owner&from={from}&length={length}",
             id.to_base62()
@@ -203,40 +234,33 @@ impl NativeApi {
     pub async fn extended_metadata(
         &self,
         request: BatchedEntityRequest,
-    ) -> Result<BatchedExtensionResponse, Error> {
-        retry_read(|| self.core.get_extended_metadata(request.clone())).await
+    ) -> Answer<BatchedExtensionResponse> {
+        Ok(retry_read(|| self.core.get_extended_metadata(request.clone())).await?)
     }
 
     /// The public profile of `username`, without its playlists and artists.
-    pub async fn user_profile(&self, username: &str) -> Result<Value, Error> {
-        let bytes = self
-            .core
-            .get_user_profile(username, Some(0), Some(0))
-            .await?;
+    pub async fn user_profile(&self, username: &str) -> Answer<Value> {
+        let bytes = retry_read(|| self.core.get_user_profile(username, Some(0), Some(0))).await?;
         serde_json::from_slice(&bytes).map_err(unreadable)
     }
 
     /// A radio station of `count` tracks around the `seed` uri.
-    pub async fn station(&self, seed: &str, count: usize) -> Result<Value, Error> {
-        let bytes = self
-            .core
-            .get_apollo_station("tracks", seed, Some(count), Vec::new(), false)
-            .await?;
+    pub async fn station(&self, seed: &str, count: usize) -> Answer<Value> {
+        let bytes = retry_read(|| {
+            self.core
+                .get_apollo_station("tracks", seed, Some(count), Vec::new(), false)
+        })
+        .await?;
         serde_json::from_slice(&bytes).map_err(unreadable)
     }
 
     /// Registers this session's device and returns the account's cluster.
-    pub async fn put_connect_state(&self, request: &PutStateRequest) -> Result<Cluster, Error> {
+    pub async fn put_connect_state(&self, request: &PutStateRequest) -> Answer<Cluster> {
         let bytes = self.core.put_connect_state_request(request).await?;
         Cluster::parse_from_bytes(&bytes).map_err(unreadable)
     }
 
-    pub async fn transfer(
-        &self,
-        from: &str,
-        to: &str,
-        request: &TransferRequest,
-    ) -> Result<(), Error> {
+    pub async fn transfer(&self, from: &str, to: &str, request: &TransferRequest) -> Answer<()> {
         self.core.transfer(from, to, Some(request)).await?;
         Ok(())
     }
@@ -246,7 +270,7 @@ impl NativeApi {
         set: &str,
         token: &str,
         limit: i32,
-    ) -> Result<PageResponse, Error> {
+    ) -> Answer<PageResponse> {
         let request = PageRequest {
             username: self.session.username(),
             set: set.into(),
@@ -254,14 +278,9 @@ impl NativeApi {
             limit,
         };
         let bytes = retry_read(|| self.collection("/collection/v2/paging", &request)).await?;
-        PageResponse::decode(bytes)
-            .map_err(|_| Error::failed_precondition("Invalid Spotify collection response"))
+        decode(bytes)
     }
-    pub async fn write_collection(
-        &self,
-        set: &str,
-        items: Vec<CollectionItem>,
-    ) -> Result<(), Error> {
+    pub async fn write_collection(&self, set: &str, items: Vec<CollectionItem>) -> Answer<()> {
         let request = WriteRequest {
             username: self.session.username(),
             set: set.into(),
@@ -270,7 +289,7 @@ impl NativeApi {
         self.collection("/collection/v2/write", &request).await?;
         Ok(())
     }
-    pub async fn collection_contains(&self, set: &str, uris: &[&str]) -> Result<Vec<bool>, Error> {
+    pub async fn collection_contains(&self, set: &str, uris: &[&str]) -> Answer<Vec<bool>> {
         let request = ContainsRequest {
             username: self.session.username(),
             set: set.into(),
@@ -282,13 +301,10 @@ impl NativeApi {
                 })
                 .collect(),
         };
-        let bytes = self.collection("/collection/v2/contains", &request).await?;
-        let result = ContainsResponse::decode(bytes)
-            .map_err(|_| Error::failed_precondition("Invalid Spotify collection response"))?;
+        let bytes = retry_read(|| self.collection("/collection/v2/contains", &request)).await?;
+        let result: ContainsResponse = decode(bytes)?;
         if result.found.len() != uris.len() {
-            return Err(Error::failed_precondition(
-                "Incomplete Spotify collection response",
-            ));
+            return Err(unreadable("incomplete collection answer"));
         }
         Ok(result.found)
     }
@@ -315,17 +331,17 @@ impl NativeApi {
         &self,
         path: &str,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Answer<SelectedListContent> {
         let bytes = self
             .proto(path, changes, "application/x-www-form-urlencoded")
             .await?;
-        Ok(SelectedListContent::parse_from_bytes(&bytes)?)
+        SelectedListContent::parse_from_bytes(&bytes).map_err(unreadable)
     }
     pub async fn post_playlist_changes(
         &self,
         id: &SpotifyId,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Answer<SelectedListContent> {
         self.playlist_changes(
             &format!("/playlist/v2/playlist/{}/changes", id.to_base62()),
             changes,
@@ -335,7 +351,7 @@ impl NativeApi {
     pub async fn post_rootlist_changes(
         &self,
         changes: &ListChanges,
-    ) -> Result<SelectedListContent, Error> {
+    ) -> Answer<SelectedListContent> {
         self.playlist_changes(
             &format!(
                 "/playlist/v2/user/{}/rootlist/changes",
@@ -350,7 +366,7 @@ impl NativeApi {
         operation: &str,
         hash: &str,
         variables: Value,
-    ) -> Result<Value, Error> {
+    ) -> Answer<Value> {
         let body = json!({"operationName":operation,"variables":variables,"extensions":{"persistedQuery":{"version":1,"sha256Hash":hash}}}).to_string();
         let headers = HeaderMap::from_iter([
             (
@@ -363,18 +379,22 @@ impl NativeApi {
             ),
             (
                 http::HeaderName::from_static("spotify-app-version"),
-                librespot_core::version::spotify_semantic_version().parse()?,
+                librespot_core::version::spotify_semantic_version()
+                    .parse()
+                    .map_err(Error::from)?,
             ),
         ]);
-        let bytes = self
-            .send(
+        // A search changes nothing, so a passing server error is asked again.
+        let bytes = retry_read(|| {
+            self.send(
                 &Method::POST,
                 "https://api-partner.spotify.com/pathfinder/v2/query".into(),
-                headers,
+                headers.clone(),
                 body.as_bytes(),
             )
-            .await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        })
+        .await?;
+        serde_json::from_slice(&bytes).map_err(unreadable)
     }
     /// The dealer connection of the observer, when one is registered. A
     /// command to a device the caller named is sent without it.
@@ -385,11 +405,7 @@ impl NativeApi {
         }
         Ok(())
     }
-    pub async fn send_player_command(
-        &self,
-        target: &str,
-        mut command: Value,
-    ) -> Result<Bytes, Error> {
+    pub async fn send_player_command(&self, target: &str, mut command: Value) -> Answer<Bytes> {
         let now = chrono::Utc::now().timestamp_millis();
         let id = format!("{:032x}", rand::random::<u128>());
         if let Some(object) = command.as_object_mut() {
@@ -398,41 +414,47 @@ impl NativeApi {
         }
         let body = json!({"command":command,"connection_type":"wlan","intent_id":id}).to_string();
         let mut headers = HeaderMap::new();
-        headers.insert(http::header::CONTENT_TYPE, "application/json".parse()?);
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
         self.connection_header(&mut headers)?;
-        self.request(
-            &Method::POST,
-            &format!(
-                "/connect-state/v1/player/command/from/{}/to/{target}",
-                self.session.device_id()
-            ),
-            Some(headers),
-            Some(body.as_bytes()),
-        )
-        .await
+        Ok(self
+            .request(
+                &Method::POST,
+                &format!(
+                    "/connect-state/v1/player/command/from/{}/to/{target}",
+                    self.session.device_id()
+                ),
+                Some(headers),
+                Some(body.as_bytes()),
+            )
+            .await?)
     }
-    pub async fn set_remote_volume(&self, target: &str, volume: u16) -> Result<Bytes, Error> {
+    pub async fn set_remote_volume(&self, target: &str, volume: u16) -> Answer<Bytes> {
         let body = SetVolumeCommand {
             volume: volume.into(),
             ..Default::default()
         }
-        .write_to_bytes()?;
+        .write_to_bytes()
+        .map_err(Error::from)?;
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::CONTENT_TYPE,
-            "application/x-protobuf".parse()?,
+            http::HeaderValue::from_static("application/x-protobuf"),
         );
         self.connection_header(&mut headers)?;
-        self.request(
-            &Method::PUT,
-            &format!(
-                "/connect-state/v1/connect/volume/from/{}/to/{target}",
-                self.session.device_id()
-            ),
-            Some(headers),
-            Some(&body),
-        )
-        .await
+        Ok(self
+            .request(
+                &Method::PUT,
+                &format!(
+                    "/connect-state/v1/connect/volume/from/{}/to/{target}",
+                    self.session.device_id()
+                ),
+                Some(headers),
+                Some(&body),
+            )
+            .await?)
     }
 }
 
@@ -467,5 +489,27 @@ mod tests {
         );
         let text_only = || Error::unavailable("timed out after 503 s");
         assert_eq!(calls_until_ok(text_only).await, 1, "text is not a status");
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_status_spotify_sent() {
+        let status = |error: Error| SpotifyApiError::from(error).status;
+        assert_eq!(
+            status(status_error(StatusCode::PRECONDITION_FAILED)),
+            StatusCode::PRECONDITION_FAILED
+        );
+        let librespot = HttpClientError::StatusCode(StatusCode::PRECONDITION_FAILED);
+        assert_eq!(status(librespot.into()), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(
+            status(Error::invalid_argument("Invalid native path")),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn a_collection_answer_that_does_not_decode_is_unavailable_not_refused() {
+        let garbage = Bytes::from_static(&[0xff, 0xff, 0xff]);
+        let error = decode::<PageResponse>(garbage).unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
