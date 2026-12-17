@@ -162,8 +162,7 @@ Record the commit SHA and the binary's SHA-256 in your app, and check the hash b
 - `backend/` is the crate. `src/soloist/` installs Soloist, `src/spotify/` is the session bridge, `src/mpris/` is the MPRIS bridge.
 - `.github/workflows/ci.yml` runs the checks below on Linux.
 - `NOTICE.md` and `THIRD_PARTY_NOTICES.md` hold the attributions.
-- The `upstream` branch is an unmodified copy of an Omarchy-Spotify commit; `git diff upstream main` shows what this fork changes.
-- The other top-level files are the upstream Omarchy plugin. They expect the upstream backend and do not run against this binary.
+- The `upstream` branch is an unmodified copy of an Omarchy-Spotify commit, with the Omarchy plugin that `main` does not carry; `git diff origin/upstream origin/main -- backend` shows what this fork changes in the crate.
 
 ## Develop and test
 
