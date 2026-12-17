@@ -416,12 +416,8 @@ fn body_uris(body: Option<&Value>, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// `POST playlists/{id}/items` with `{"uris": [...]}`, added at the end.
-pub async fn add_items(
-    session: &SpotifySession,
-    id: &str,
-    body: Option<&Value>,
-) -> anyhow::Result<Value> {
+/// The uris an add request names; each must be a Spotify uri.
+fn added_uris(body: Option<&Value>) -> anyhow::Result<Vec<String>> {
     let uris: Vec<String> = body_uris(body, "uris")
         .iter()
         .filter_map(|uri| uri.as_str().map(str::to_string))
@@ -429,6 +425,22 @@ pub async fn add_items(
     if uris.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "No uris"));
     }
+    if let Some(uri) = uris.iter().find(|uri| Uri::parse(uri).is_none()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported uri {uri}"),
+        ));
+    }
+    Ok(uris)
+}
+
+/// `POST playlists/{id}/items` with `{"uris": [...]}`, added at the end.
+pub async fn add_items(
+    session: &SpotifySession,
+    id: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<Value> {
+    let uris = added_uris(body)?;
     let current = fetch_playlist(session, id, 0, 1).await?;
     let items = uris.iter().map(|uri| item(uri, true, None)).collect();
     let changes = list_changes(session, current.revision(), vec![add_op(items, None)]);
@@ -764,6 +776,31 @@ mod tests {
         ] {
             assert!(op(length.clone()).is_err(), "{length}");
         }
+    }
+
+    #[test]
+    fn only_spotify_uris_are_added_to_a_playlist() {
+        let added = |uris: Value| added_uris(Some(&json!({ "uris": uris })));
+        assert_eq!(
+            added(json!([
+                "spotify:track:a",
+                "spotify:local:Artist:Album:Song:215"
+            ]))
+            .unwrap(),
+            vec!["spotify:track:a", "spotify:local:Artist:Album:Song:215"]
+        );
+        for refused in [
+            json!([""]),
+            json!(["spotify:track:"]),
+            json!(["spotify:track:a", "spotify::b"]),
+            json!(["https://open.spotify.com/track/a"]),
+            json!([]),
+            json!("spotify:track:a"),
+            json!(null),
+        ] {
+            assert!(added(refused.clone()).is_err(), "{refused}");
+        }
+        assert!(added_uris(None).is_err(), "no body");
     }
 
     #[test]
