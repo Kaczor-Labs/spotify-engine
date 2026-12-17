@@ -13,7 +13,9 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 - End `GET /me/following` when its `after` artist is no longer followed, instead of restarting from the first artist.
 - Answer `400`, not `503`, for a request whose path or method is invalid.
 - Cap a page at 100 items, whatever `limit` asks for.
-- Refuse a Spotify uri with an empty kind or id, so a library write with one answers `400`.
+- Refuse a Spotify uri with an empty kind or id, so a library or queue request with one answers `400`.
+- Answer `501` for a path with an empty id, such as `/albums//tracks`.
+- Refuse a playlist move whose `range_length` is not a whole number.
 - Give a `spotify:local:` track a length of `0` when its seconds are negative or too large, and keep a literal `&` in its names.
 - Report an MPRIS `Seeked` position inside the track, as `Position` does.
 - Keep a Soloist build time or crash count at the edge of its number range from wrapping.
