@@ -170,8 +170,9 @@ pub async fn playlist(session: &SpotifySession, id: &str) -> anyhow::Result<Valu
 }
 
 fn local_track(uri: &str) -> Value {
+    // A part is form-encoded, and a literal `&` would end it early.
     let decode = |part: &str| {
-        url::form_urlencoded::parse(format!("x={part}").as_bytes())
+        url::form_urlencoded::parse(format!("x={}", part.replace('&', "%26")).as_bytes())
             .next()
             .map(|(_, value)| value.into_owned())
             .unwrap_or_default()
@@ -674,6 +675,17 @@ mod tests {
         assert_eq!(broken["artists"][0]["name"], "\u{fffd}");
         assert_eq!(broken["album"]["name"], "%ZZ");
         assert_eq!(broken["name"], "%");
+    }
+
+    #[test]
+    fn an_ampersand_in_a_local_uri_stays_in_the_name() {
+        let track = local_track("spotify:local:AC&DC:Back+in+Black:Hells+Bells+&+more:312");
+        assert_eq!(track["artists"][0]["name"], "AC&DC");
+        assert_eq!(track["name"], "Hells Bells & more");
+        assert_eq!(track["duration_ms"], 312_000);
+        let encoded = local_track("spotify:local:AC%26DC:a=b:c:1");
+        assert_eq!(encoded["artists"][0]["name"], "AC&DC");
+        assert_eq!(encoded["album"]["name"], "a=b");
     }
 
     #[test]
