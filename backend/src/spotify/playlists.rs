@@ -356,7 +356,11 @@ async fn post_changes(
 
 fn reorder_op(body: &Value, total: i32) -> anyhow::Result<Op> {
     let start = body["range_start"].as_i64().unwrap_or(-1);
-    let length = body["range_length"].as_i64().unwrap_or(1);
+    // Only a missing length means one item; any other non-integer is refused.
+    let length = match body.get("range_length") {
+        None | Some(Value::Null) => 1,
+        Some(length) => length.as_i64().unwrap_or(-1),
+    };
     let before = body["insert_before"].as_i64().unwrap_or(-1);
     if start < 0
         || length < 1
@@ -738,6 +742,27 @@ mod tests {
             json!({ "range_start": 18446744073709551615u64, "insert_before": 1 }),
         ] {
             assert!(reorder_op(&body, 3).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_move_length_that_is_no_whole_number_is_refused() {
+        let op = |length: Value| {
+            reorder_op(
+                &json!({ "range_start": 0, "range_length": length, "insert_before": 3 }),
+                3,
+            )
+        };
+        assert_eq!(op(json!(null)).unwrap().mov.length(), 1, "the default");
+        assert_eq!(op(json!(2)).unwrap().mov.length(), 2);
+        for length in [
+            json!("2"),
+            json!(1.5),
+            json!(18446744073709551615u64),
+            json!([2]),
+            json!(true),
+        ] {
+            assert!(op(length.clone()).is_err(), "{length}");
         }
     }
 
