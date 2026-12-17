@@ -4,6 +4,17 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 
 ## Unreleased
 
+- Answer a failed Spotify call with the status Spotify sent, so a `412` stays `412`, and answer `503` for a collection reply that does not decode. Retry passing server errors on more idempotent reads.
+- Move to the next search hash only on HTTP `412` or `PersistedQueryNotFound`. Report any other search error instead of calling every hash retired.
+- Forget the cached playlist list after a playlist edit, and list the same playlists in `me/playlists` and `me/library/contains`.
+- Answer `POST me/playlists` with the sent description and the real `snapshot_id`.
+- Give a `spotify:local:` track `external_ids` and `popularity`, so it parses as a full Web API track.
+- Do not cache a library set cut off at the page limit. Lock each library set on its own, and cache a uri saved twice in one request once.
+- Refuse a play request whose context, offset or track uri is not a Spotify uri.
+- Refuse a dealer connection without a connection id.
+- Shut the librespot session down when a connect is cancelled or fails after login.
+- Keep the Soloist WebSocket when publishing on D-Bus fails, start a new track at position 0, and send `CanSeek` only when it changes.
+- Remove the Soloist staging directory on every way out of `ensure`, log a build `prune` cannot remove and keep its crash record.
 - Remove the upstream Omarchy plugin with its scripts, tests, docs and workflows from `main`. They stay on the `upstream` branch.
 - Saturate out-of-range MPRIS positions and lengths instead of aborting the `mpris` bridge.
 - Reject a `NaN` MPRIS volume instead of muting.

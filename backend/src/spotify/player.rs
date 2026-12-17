@@ -2,7 +2,7 @@
 //! Playback state and remote control through connect-state. A hidden observer
 //! device keeps the account's device cluster, pushed by the dealer, in memory.
 
-use super::api::{Query, api_error, upstream_error};
+use super::api::{Query, SpotifyApiError, api_error};
 use super::json::Uri;
 use super::metadata;
 use super::session::{SpotifySession, retire};
@@ -37,16 +37,9 @@ impl Observer {
         api: NativeApi,
         device_name: String,
     ) -> anyhow::Result<Arc<Self>> {
-        let mut connection_ids =
-            session
-                .dealer()
-                .listen_for("hm://pusher/v1/connections/", |message| {
-                    Ok(message
-                        .headers
-                        .get("Spotify-Connection-Id")
-                        .cloned()
-                        .unwrap_or_default())
-                })?;
+        let mut connection_ids = session
+            .dealer()
+            .listen_for("hm://pusher/v1/connections/", connection_id)?;
         let updates = session.dealer().listen_for(
             "hm://connect-state/v1/cluster",
             Message::from_raw::<ClusterUpdate>,
@@ -101,6 +94,17 @@ impl Observer {
             state.is_paused = !playing;
         }
     }
+}
+
+/// The dealer connection a pusher message names. A message without one is
+/// refused: an empty id would register a device no command can reach.
+fn connection_id(message: Message) -> Result<String, librespot_core::Error> {
+    message
+        .headers
+        .get("Spotify-Connection-Id")
+        .filter(|id| !id.is_empty())
+        .cloned()
+        .ok_or_else(|| librespot_core::Error::unavailable("no Spotify-Connection-Id"))
 }
 
 /// Keeps the observer's cluster current. Returns when the dealer stops, the
@@ -182,9 +186,7 @@ async fn register(
         }),
         ..Default::default()
     };
-    api.put_connect_state(&request)
-        .await
-        .map_err(upstream_error)
+    api.put_connect_state(&request).await.map_err(Into::into)
 }
 
 fn device_type(device_type: DeviceType) -> &'static str {
@@ -341,14 +343,14 @@ pub async fn queue(session: &SpotifySession) -> anyhow::Result<Value> {
 
 /// A device that refuses a command answers 403, which the Web API words as a
 /// restriction.
-fn command_error(error: librespot_core::Error) -> anyhow::Error {
-    if error.kind == librespot_core::error::ErrorKind::PermissionDenied {
+fn command_error(error: SpotifyApiError) -> anyhow::Error {
+    if error.status == StatusCode::FORBIDDEN {
         return api_error(
             StatusCode::FORBIDDEN,
             "Player command failed: Restriction violated",
         );
     }
-    upstream_error(error)
+    error.into()
 }
 
 fn no_active_device() -> anyhow::Error {
@@ -441,31 +443,48 @@ fn is_playing_on(cluster: &Cluster, device_id: &str) -> bool {
     cluster.active_device_id == device_id && state.is_playing && !state.is_paused
 }
 
+/// A uri a play body names; it must be a Spotify uri, as for the queue and
+/// playlist edits.
+fn play_uri(uri: &str) -> anyhow::Result<&str> {
+    if Uri::parse(uri).is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported uri {uri}"),
+        ));
+    }
+    Ok(uri)
+}
+
 /// The `play` command for a Web API play body; `None` for a bare resume.
-fn play_command(body: Option<&Value>) -> Option<Value> {
-    let body = body.filter(|body| body.is_object())?;
+fn play_command(body: Option<&Value>) -> anyhow::Result<Option<Value>> {
+    let Some(body) = body.filter(|body| body.is_object()) else {
+        return Ok(None);
+    };
     let offset = &body["offset"];
     // The index always goes along: a relinked track has another URI in the
     // context, and the URI alone would then start at the wrong place.
     let mut skip_to = serde_json::Map::new();
     if let Some(uri) = offset["uri"].as_str() {
-        skip_to.insert("track_uri".into(), uri.into());
+        skip_to.insert("track_uri".into(), play_uri(uri)?.into());
     }
     if let Some(position) = offset["position"].as_u64() {
         skip_to.insert("track_index".into(), position.into());
     }
     let context = if let Some(uri) = body["context_uri"].as_str() {
+        let uri = play_uri(uri)?;
         json!({ "uri": uri, "url": format!("context://{uri}"), "metadata": {} })
     } else {
-        let tracks: Vec<Value> = body["uris"]
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|uri| json!({ "uri": uri }))
-            .collect();
+        let Some(uris) = body["uris"].as_array() else {
+            return Ok(None);
+        };
+        let mut tracks = Vec::with_capacity(uris.len());
+        for uri in uris {
+            let uri = uri.as_str().unwrap_or_default();
+            tracks.push(json!({ "uri": play_uri(uri)? }));
+        }
         json!({ "uri": "", "url": "", "metadata": {}, "pages": [{ "tracks": tracks }] })
     };
-    Some(json!({
+    Ok(Some(json!({
       "endpoint": "play",
       "context": context,
       "play_origin": { "feature_identifier": "spotify-engine", "feature_version": env!("CARGO_PKG_VERSION") },
@@ -474,7 +493,7 @@ fn play_command(body: Option<&Value>) -> Option<Value> {
         "skip_to": skip_to,
         "player_options_override": {},
       },
-    }))
+    })))
 }
 
 pub async fn play(
@@ -482,8 +501,10 @@ pub async fn play(
     query: Query<'_>,
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
+    // A bad body is refused before any device lookup.
+    let play = play_command(body)?;
     let target = resolve_target(session, query).await?;
-    let command = match play_command(body) {
+    let command = match play {
         Some(play) => play,
         None => {
             let observer = target.observer.as_ref();
@@ -677,11 +698,56 @@ mod tests {
     }
 
     #[test]
+    fn a_play_body_names_only_spotify_uris() {
+        for body in [
+            json!({ "context_uri": "https://open.spotify.com/playlist/x" }),
+            json!({ "context_uri": "spotify:playlist:x", "offset": { "uri": "y" } }),
+            json!({ "uris": ["spotify:track:a", "not a uri"] }),
+            json!({ "uris": ["spotify:track:a", 7] }),
+        ] {
+            let error = play_command(Some(&body)).unwrap_err();
+            let status = error.downcast::<SpotifyApiError>().unwrap().status;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_play_body_is_refused_before_any_device_lookup() {
+        let session = SpotifySession::unconnected();
+        let body = json!({ "context_uri": "not-a-uri" });
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            play(&session, Query::default(), Some(&body)),
+        )
+        .await
+        .expect("the body is checked first")
+        .unwrap_err();
+        let status = error.downcast::<SpotifyApiError>().unwrap().status;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_pusher_message_without_a_connection_id_is_refused() {
+        let message = |id: Option<&str>| Message {
+            headers: id
+                .map(|id| ("Spotify-Connection-Id".to_string(), id.to_string()))
+                .into_iter()
+                .collect(),
+            payload: librespot_core::dealer::protocol::PayloadValue::Empty,
+            uri: "hm://pusher/v1/connections/x".into(),
+        };
+        assert_eq!(connection_id(message(Some("abc"))).unwrap(), "abc");
+        assert!(connection_id(message(Some(""))).is_err());
+        assert!(connection_id(message(None)).is_err());
+    }
+
+    #[test]
     fn a_play_body_becomes_a_play_command() {
         let context = play_command(Some(&json!({
           "context_uri": "spotify:playlist:x",
           "offset": { "uri": "spotify:track:y" },
         })))
+        .unwrap()
         .unwrap();
         assert_eq!(context["context"]["uri"], "spotify:playlist:x");
         assert_eq!(
@@ -693,6 +759,7 @@ mod tests {
           "uris": ["spotify:track:a", "spotify:track:b"],
           "offset": { "position": 1 },
         })))
+        .unwrap()
         .unwrap();
         assert_eq!(
             list["context"]["pages"][0]["tracks"][1]["uri"],
@@ -700,7 +767,7 @@ mod tests {
         );
         assert_eq!(list["options"]["skip_to"]["track_index"], 1);
 
-        assert!(play_command(None).is_none(), "no body is a resume");
+        assert!(play_command(None).unwrap().is_none(), "no body is a resume");
     }
 
     #[test]
@@ -709,6 +776,7 @@ mod tests {
           "context_uri": "spotify:playlist:x",
           "offset": { "uri": "spotify:track:y", "position": 7 },
         })))
+        .unwrap()
         .unwrap();
         let skip_to = &both["options"]["skip_to"];
         assert_eq!(skip_to["track_index"], 7, "the uri must not drop the index");
@@ -718,13 +786,16 @@ mod tests {
           "context_uri": "spotify:playlist:x",
           "offset": { "position": 0 },
         })))
+        .unwrap()
         .unwrap();
         assert_eq!(
             index_only["options"]["skip_to"],
             json!({ "track_index": 0 })
         );
 
-        let none = play_command(Some(&json!({ "context_uri": "spotify:playlist:x" }))).unwrap();
+        let none = play_command(Some(&json!({ "context_uri": "spotify:playlist:x" })))
+            .unwrap()
+            .unwrap();
         assert_eq!(none["options"]["skip_to"], json!({}));
     }
 
@@ -896,13 +967,13 @@ mod tests {
     #[test]
     fn a_refused_command_reads_as_a_web_api_restriction() {
         let status = |error: anyhow::Error| error.downcast::<SpotifyApiError>().unwrap().status;
-        let refused = command_error(librespot_core::Error::permission_denied("no"));
+        let refused = command_error(librespot_core::Error::permission_denied("no").into());
         assert!(
             refused.to_string().contains("Restriction violated"),
             "{refused}"
         );
         assert_eq!(status(refused), StatusCode::FORBIDDEN);
-        let other = command_error(librespot_core::Error::unavailable("down"));
+        let other = command_error(librespot_core::Error::unavailable("down").into());
         assert_eq!(status(other), StatusCode::SERVICE_UNAVAILABLE);
     }
 

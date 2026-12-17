@@ -4,6 +4,7 @@ mod platform;
 mod private;
 mod soloist;
 mod spotify;
+mod uri;
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -136,7 +137,7 @@ fn default_state_dir() -> Result<PathBuf> {
 
 async fn launch(cli: Cli) -> Result<i32> {
     if cli.licenses {
-        println!("{}", spotify::LICENSE_NOTICE);
+        println!("{}", spotify::LICENSE_NOTICE.trim_end());
         return Ok(0);
     }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();

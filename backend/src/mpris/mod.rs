@@ -280,7 +280,8 @@ fn frame(command: &Value) -> Message {
 }
 
 /// One WebSocket connection, from connect until either side closes it.
-/// `publish` gets what each Soloist event changes.
+/// `publish` gets what each Soloist event changes; its failure is logged and
+/// does not end the connection.
 async fn connection<F, Fut>(
     endpoint: &Endpoint,
     bridge: &Bridge,
@@ -330,7 +331,11 @@ where
                     }
                     let update = bridge.player().apply_at(&event, now_ms());
                     let refresh = update.refresh;
-                    publish(update).await?;
+                    // A D-Bus failure is no fault of the WebSocket, so the
+                    // connection to Soloist stays.
+                    if let Err(error) = publish(update).await {
+                        log::warn!("could not publish the player state on D-Bus: {error:#}");
+                    }
                     if refresh {
                         socket.send(frame(&command("get_state", Value::Null))).await?;
                     }
@@ -489,6 +494,33 @@ mod tests {
         assert_eq!(bridge.player().playback_status(), PlaybackStatus::Playing);
         assert_eq!(bridge.player().mpris_volume(), 0.3);
         assert_eq!(*announced.lock().unwrap(), 2, "status and volume");
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_d_bus_failure_keeps_the_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = Endpoint::Fixed(listener.local_addr().unwrap());
+        let (heard, mut received) = mpsc::channel(8);
+        let fake = tokio::spawn(soloist(listener, heard));
+        let (commands, mut pending) = mpsc::channel(8);
+        let bridge = Bridge {
+            player: Arc::default(),
+            commands,
+            connected: Arc::default(),
+        };
+        let run = connection(&endpoint, &bridge, &mut pending, |update| {
+            if !update.properties.is_empty() {
+                let _ = bridge.simple("pause");
+            }
+            async { Err(anyhow::anyhow!("the session bus is gone")) }
+        });
+        tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("Soloist closes the connection")
+            .unwrap();
+        assert_eq!(received.recv().await.unwrap()["command"], "get_state");
+        assert_eq!(received.recv().await.unwrap()["command"], "pause");
         fake.await.unwrap();
     }
 

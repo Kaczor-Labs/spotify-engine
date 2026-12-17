@@ -2,7 +2,7 @@
 //! Search through Pathfinder's persisted `searchDesktop` query. Pathfinder
 //! ranks; the catalogue objects come from extended-metadata.
 
-use super::api::{PageUrl, Query, api_error, upstream_error};
+use super::api::{PageUrl, Query, SpotifyApiError, api_error};
 use super::json::{self, Uri};
 use super::metadata::hydrate;
 use super::session::SpotifySession;
@@ -90,8 +90,20 @@ impl SearchHashes {
     }
 }
 
-/// Asks `query` with each hash from `start` on. Spotify answers a retired hash
-/// with HTTP 412; only then the next hash is tried.
+/// Whether Pathfinder no longer knows the persisted query: the hash is
+/// retired, though the answer came back with HTTP 200.
+fn query_not_found(answer: &Value) -> bool {
+    answer["errors"].as_array().is_some_and(|errors| {
+        errors.iter().any(|error| {
+            error["message"] == "PersistedQueryNotFound"
+                || error["extensions"]["code"] == "PERSISTED_QUERY_NOT_FOUND"
+        })
+    })
+}
+
+/// Asks `query` with each hash from `start` on. Only a retired hash, answered
+/// with HTTP 412 or `PersistedQueryNotFound`, moves on to the next one; any
+/// other failure is the answer.
 async fn rotate<F, Fut>(
     hashes: &[String],
     start: usize,
@@ -99,7 +111,7 @@ async fn rotate<F, Fut>(
 ) -> anyhow::Result<(usize, Value)>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = Result<Value, librespot_core::Error>>,
+    Fut: std::future::Future<Output = Result<Value, SpotifyApiError>>,
 {
     for step in 0..hashes.len() {
         let index = (start + step) % hashes.len();
@@ -107,12 +119,17 @@ where
             Ok(answer) if answer["data"]["searchV2"].is_object() => {
                 return Ok((index, answer["data"]["searchV2"].clone()));
             }
-            Ok(answer) => log::warn!("searchDesktop gave no result: {}", answer["errors"]),
-            Err(error) if error.kind == librespot_core::error::ErrorKind::FailedPrecondition => {
-                log::warn!("searchDesktop hash {} is retired", &hashes[index][..8]);
+            Ok(answer) if query_not_found(&answer) => {}
+            Ok(answer) => {
+                return Err(api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("Search failed: {}", answer["errors"]),
+                ));
             }
-            Err(error) => return Err(upstream_error(error)),
+            Err(error) if error.status == StatusCode::PRECONDITION_FAILED => {}
+            Err(error) => return Err(error.into()),
         }
+        log::warn!("searchDesktop hash {} is retired", &hashes[index][..8]);
     }
     Err(api_error(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -354,6 +371,13 @@ mod tests {
         assert_eq!(candidates(&[]).len(), SEARCH_DESKTOP_HASHES.len());
     }
 
+    fn refusal(status: StatusCode) -> SpotifyApiError {
+        SpotifyApiError {
+            status,
+            body: String::new(),
+        }
+    }
+
     #[tokio::test]
     async fn a_retired_hash_answers_412_and_the_next_one_is_tried() {
         let hashes = vec![hash('a'), hash('b'), hash('c')];
@@ -363,7 +387,7 @@ mod tests {
             let retired = hash.starts_with('a');
             async move {
                 if retired {
-                    Err(librespot_core::Error::failed_precondition("HTTP 412"))
+                    Err(refusal(StatusCode::PRECONDITION_FAILED))
                 } else {
                     Ok(json!({ "data": { "searchV2": { "tracksV2": {} } } }))
                 }
@@ -387,7 +411,7 @@ mod tests {
     async fn search_reports_when_every_hash_is_retired() {
         let hashes = vec![hash('a'), hash('b')];
         let error = rotate(&hashes, 0, |_| async {
-            Err(librespot_core::Error::failed_precondition("HTTP 412"))
+            Err(refusal(StatusCode::PRECONDITION_FAILED))
         })
         .await
         .unwrap_err();
@@ -404,7 +428,7 @@ mod tests {
         let mut calls = 0;
         let error = rotate(&hashes, 0, |_| {
             calls += 1;
-            async { Err(librespot_core::Error::unauthenticated("HTTP 401")) }
+            async { Err(refusal(StatusCode::UNAUTHORIZED)) }
         })
         .await
         .unwrap_err();
@@ -413,6 +437,37 @@ mod tests {
             .downcast_ref::<crate::spotify::api::SpotifyApiError>()
             .unwrap();
         assert_eq!(refusal.status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn only_an_unknown_persisted_query_moves_to_the_next_hash() {
+        let hashes = vec![hash('a'), hash('b')];
+        let mut calls = 0;
+        let found = rotate(&hashes, 0, |hash| {
+            calls += 1;
+            let retired = hash.starts_with('a');
+            async move {
+                Ok(if retired {
+                    json!({ "errors": [{ "message": "PersistedQueryNotFound" }] })
+                } else {
+                    json!({ "data": { "searchV2": {} } })
+                })
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!((found.0, calls), (1, 2));
+
+        let mut calls = 0;
+        let error = rotate(&hashes, 0, |_| {
+            calls += 1;
+            async { Ok(json!({ "errors": [{ "message": "Variable searchTerm is invalid" }] })) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(calls, 1, "a plain GraphQL error is no retired hash");
+        assert!(!error.to_string().contains("retired"), "{error}");
+        assert!(error.to_string().contains("searchTerm"), "{error}");
     }
 
     #[test]

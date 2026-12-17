@@ -142,18 +142,23 @@ pub struct StoreLock<'a> {
 }
 
 impl StoreLock<'_> {
-    /// Empties the staging directory.
-    pub fn clear_staging(&self) -> Result<()> {
-        let staging = self.store.staging();
-        match fs::remove_dir_all(&staging) {
+    /// An empty staging directory for one download. Only the lock holder
+    /// gets one, and it is removed again when the guard is dropped, on any
+    /// way out.
+    pub fn staging(&self) -> Result<Staging<'_>> {
+        let path = self.store.staging();
+        match fs::remove_dir_all(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("could not clear {}", staging.display()));
+                return Err(error).with_context(|| format!("could not clear {}", path.display()));
             }
         }
-        private_dir(&staging)
+        private_dir(&path)?;
+        Ok(Staging {
+            path,
+            _lock: std::marker::PhantomData,
+        })
     }
 
     /// Moves `name` to another build in one atomic rename, or removes it.
@@ -190,20 +195,52 @@ impl StoreLock<'_> {
         )
     }
 
-    /// Builds on disk that neither pointer names are removed.
+    /// Builds on disk that neither pointer names are removed. Returns the
+    /// builds still on disk: the pointed ones and any that could not be
+    /// removed, so their crash records are kept.
     pub fn prune(&self) -> Vec<String> {
-        let keep: Vec<String> = [CURRENT, PREVIOUS]
+        let mut kept: Vec<String> = [CURRENT, PREVIOUS]
             .iter()
             .filter_map(|name| self.store.pointer(name))
             .collect();
+        let pointed = kept.len();
         if let Ok(entries) = fs::read_dir(self.store.root.join("builds")) {
             for entry in entries.flatten() {
-                if !keep.iter().any(|id| entry.file_name() == id.as_str()) {
-                    let _ = fs::remove_dir_all(entry.path());
+                let name = entry.file_name();
+                if kept[..pointed].iter().any(|id| name == id.as_str()) {
+                    continue;
+                }
+                if let Err(error) = fs::remove_dir_all(entry.path()) {
+                    log::warn!("could not remove {}: {error}", entry.path().display());
+                    kept.extend(name.to_str().map(str::to_string));
                 }
             }
         }
-        keep
+        kept
+    }
+}
+
+/// The staging directory while one lock holder downloads into it. It is
+/// removed when the guard is dropped.
+pub struct Staging<'a> {
+    path: PathBuf,
+    _lock: std::marker::PhantomData<&'a ()>,
+}
+
+impl Staging<'_> {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        match fs::remove_dir_all(&self.path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                log::warn!("could not remove {}: {error}", self.path.display());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -267,6 +304,42 @@ mod tests {
         assert!(store.build_dir(A).exists());
         assert!(!store.build_dir(B).exists());
         assert!(!store.build_dir("stale").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn staging_is_emptied_for_a_download_and_gone_after_it() {
+        let root = test_dir("store-staging");
+        let store = Store::at(&root);
+        let lock = store.lock().unwrap();
+        private_dir(&store.staging()).unwrap();
+        fs::write(store.staging().join("left-over"), b"old").unwrap();
+        {
+            let staging = lock.staging().unwrap();
+            assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+            fs::write(staging.path().join("archive.tar.gz"), b"partial").unwrap();
+        }
+        assert!(!store.staging().exists(), "the guard removes staging");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_build_that_cannot_be_removed_is_reported_as_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = test_dir("store-prune-stuck");
+        let store = Store::at(&root);
+        let lock = store.lock().unwrap();
+        let stuck = store.build_dir(B);
+        fs::create_dir_all(stuck.join("inner")).unwrap();
+        fs::write(stuck.join("inner/file"), b"x").unwrap();
+        fs::set_permissions(stuck.join("inner"), fs::Permissions::from_mode(0o500)).unwrap();
+        // Root writes into a read-only directory, and then nothing is stuck.
+        let as_root = fs::write(stuck.join("inner/probe"), b"x").is_ok();
+        if !as_root {
+            assert_eq!(lock.prune(), vec![B.to_string()]);
+            assert!(stuck.exists());
+        }
+        fs::set_permissions(stuck.join("inner"), fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

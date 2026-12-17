@@ -79,23 +79,30 @@ impl Trial {
         self.launched_at = Some(now);
     }
 
-    /// Records how the launched build ended.
-    pub fn exited(&mut self, crashed: bool, now: u64) -> Verdict {
+    /// Records how the launched build ended, and returns the verdict and the
+    /// build it is about. A build marked bad keeps the server's ETag that
+    /// `etag` gives for it, so it is not downloaded again.
+    pub fn exited(
+        &mut self,
+        crashed: bool,
+        now: u64,
+        etag: impl FnOnce(&str) -> Option<String>,
+    ) -> (Verdict, Option<String>) {
         let (Some(build), Some(launched_at)) =
             (self.launched_build.take(), self.launched_at.take())
         else {
-            return Verdict::Ignored;
+            return (Verdict::Ignored, None);
         };
         if now.saturating_sub(launched_at) >= EARLY_EXIT_SECS {
-            let record = self.builds.entry(build).or_default();
+            let record = self.builds.entry(build.clone()).or_default();
             record.proven = true;
             record.early_crashes = 0;
-            return Verdict::Proven;
+            return (Verdict::Proven, Some(build));
         }
         if !crashed {
-            return Verdict::Clean;
+            return (Verdict::Clean, Some(build));
         }
-        let record = self.builds.entry(build).or_default();
+        let record = self.builds.entry(build.clone()).or_default();
         record.early_crashes = record.early_crashes.saturating_add(1);
         let limit = if record.proven {
             BAD_AFTER_PROVEN
@@ -103,10 +110,11 @@ impl Trial {
             BAD_AFTER
         };
         if record.early_crashes < limit {
-            return Verdict::EarlyCrash;
+            return (Verdict::EarlyCrash, Some(build));
         }
         record.bad_at = Some(now);
-        Verdict::Bad
+        record.etag = etag(&build);
+        (Verdict::Bad, Some(build))
     }
 
     pub fn is_bad(&self, build: &str) -> bool {
@@ -145,7 +153,7 @@ mod tests {
 
     fn run(trial: &mut Trial, build: &str, at: u64, seconds: u64, crashed: bool) -> Verdict {
         trial.launch(build, at);
-        trial.exited(crashed, at + seconds)
+        trial.exited(crashed, at + seconds, |_| None).0
     }
 
     #[test]
@@ -170,9 +178,9 @@ mod tests {
     fn a_clock_that_ran_backwards_counts_as_an_early_exit() {
         let mut trial = Trial::default();
         trial.launch("new", 1_000);
-        assert_eq!(trial.exited(true, 10), Verdict::EarlyCrash);
+        assert_eq!(trial.exited(true, 10, |_| None).0, Verdict::EarlyCrash);
         trial.launch("new", u64::MAX);
-        assert_eq!(trial.exited(true, 0), Verdict::Bad);
+        assert_eq!(trial.exited(true, 0, |_| None).0, Verdict::Bad);
     }
 
     #[test]
@@ -199,8 +207,12 @@ mod tests {
     fn a_clean_early_exit_or_an_unknown_run_counts_nothing() {
         let mut trial = Trial::default();
         assert_eq!(run(&mut trial, "new", 0, 5, false), Verdict::Clean);
-        assert_eq!(trial.builds.get("new").map_or(0, |r| r.early_crashes), 0);
-        assert_eq!(trial.exited(true, 50), Verdict::Ignored, "no launch");
+        assert!(!trial.builds.contains_key("new"), "no empty record");
+        assert_eq!(
+            trial.exited(true, 50, |_| None),
+            (Verdict::Ignored, None),
+            "no launch"
+        );
         assert_eq!(trial.launched_build, None);
     }
 
@@ -220,8 +232,12 @@ mod tests {
     fn bad_marks_survive_pruning_and_keep_their_etag() {
         let mut trial = Trial::default();
         run(&mut trial, "bad", 0, 1, true);
-        run(&mut trial, "bad", 10, 1, true);
-        trial.builds.get_mut("bad").unwrap().etag = Some("\"tag\"".into());
+        trial.launch("bad", 10);
+        let etag = |build: &str| (build == "bad").then(|| "\"tag\"".to_string());
+        assert_eq!(
+            trial.exited(true, 11, etag),
+            (Verdict::Bad, Some("bad".to_string()))
+        );
         run(&mut trial, "gone", 20, 100, false);
         trial.retain(&["kept".to_string()]);
         assert!(trial.is_bad("bad"));
