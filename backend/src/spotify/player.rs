@@ -567,10 +567,22 @@ pub async fn volume(session: &SpotifySession, query: Query<'_>) -> anyhow::Resul
     Ok(Value::Null)
 }
 
-pub async fn add_to_queue(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+/// The uri a queue request names; it must be a Spotify uri.
+fn queue_uri<'a>(query: Query<'a>) -> anyhow::Result<&'a str> {
     let uri = query
         .get("uri")
         .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Missing uri"))?;
+    if Uri::parse(uri).is_none() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported uri {uri}"),
+        ));
+    }
+    Ok(uri)
+}
+
+pub async fn add_to_queue(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let uri = queue_uri(query)?;
     command(
         session,
         query,
@@ -892,6 +904,31 @@ mod tests {
         assert_eq!(status(refused), StatusCode::FORBIDDEN);
         let other = command_error(librespot_core::Error::unavailable("down"));
         assert_eq!(status(other), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn only_a_spotify_uri_is_queued() {
+        let queued = |uri: &str| {
+            let query = pairs(&[("uri", uri)]);
+            queue_uri(Query::new(&query)).map(str::to_string)
+        };
+        assert_eq!(
+            queued("spotify:track:2JRo0gjbX4GrCqBYdRohoo").unwrap(),
+            "spotify:track:2JRo0gjbX4GrCqBYdRohoo"
+        );
+        assert!(queued("spotify:episode:512ojhOuo1ktJprKbVcKyQ").is_ok());
+        for refused in [
+            "",
+            "spotify:track:",
+            "spotify:",
+            "track:x",
+            "https://evil.test/a",
+        ] {
+            let error = queued(refused).unwrap_err();
+            let status = error.downcast::<SpotifyApiError>().unwrap().status;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{refused:?}");
+        }
+        assert!(queue_uri(Query::default()).is_err(), "no uri at all");
     }
 
     #[test]
