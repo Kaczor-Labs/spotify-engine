@@ -96,7 +96,7 @@ impl Trial {
             return Verdict::Clean;
         }
         let record = self.builds.entry(build).or_default();
-        record.early_crashes += 1;
+        record.early_crashes = record.early_crashes.saturating_add(1);
         let limit = if record.proven {
             BAD_AFTER_PROVEN
         } else {
@@ -156,6 +156,23 @@ mod tests {
         assert_eq!(run(&mut trial, "new", 200, 59, true), Verdict::Bad);
         assert!(trial.is_bad("new"));
         assert_eq!(trial.builds["new"].bad_at, Some(259));
+    }
+
+    #[test]
+    fn a_crash_count_at_its_ceiling_still_marks_the_build_bad() {
+        let mut trial = Trial::default();
+        trial.builds.entry("worn".into()).or_default().early_crashes = u32::MAX;
+        assert_eq!(run(&mut trial, "worn", 100, 1, true), Verdict::Bad);
+        assert!(trial.is_bad("worn"));
+    }
+
+    #[test]
+    fn a_clock_that_ran_backwards_counts_as_an_early_exit() {
+        let mut trial = Trial::default();
+        trial.launch("new", 1_000);
+        assert_eq!(trial.exited(true, 10), Verdict::EarlyCrash);
+        trial.launch("new", u64::MAX);
+        assert_eq!(trial.exited(true, 0), Verdict::Bad);
     }
 
     #[test]

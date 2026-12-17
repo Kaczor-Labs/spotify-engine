@@ -41,6 +41,10 @@ pub fn upstream_error(error: librespot_core::Error) -> anyhow::Error {
     api_error(status, error.to_string())
 }
 
+/// The most items one page holds, whatever the request asks for. One request
+/// must not make the engine look up a whole library.
+const MAX_PAGE_SIZE: usize = 100;
+
 /// The query of one Web API request.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Query<'a>(&'a [(String, String)]);
@@ -57,12 +61,15 @@ impl<'a> Query<'a> {
             .map(|(_, value)| value.as_str())
     }
 
-    /// `offset` and `limit`, with the Web API's defaults.
+    /// `offset` and `limit`, with the Web API's defaults. A limit outside
+    /// 1 to [`MAX_PAGE_SIZE`] is moved to the nearer end.
     pub fn paging(self, default_limit: usize) -> Paging {
         let number = |key| self.get(key).and_then(|value| value.parse().ok());
         Paging {
             offset: number("offset").unwrap_or(0),
-            limit: number("limit").unwrap_or(default_limit).max(1),
+            limit: number("limit")
+                .unwrap_or(default_limit)
+                .clamp(1, MAX_PAGE_SIZE),
         }
     }
 }
@@ -154,5 +161,24 @@ mod tests {
             .is_empty()
         );
         assert_eq!(Query::default().paging(50).limit, 50);
+    }
+
+    #[test]
+    fn a_hostile_page_size_or_offset_stays_inside_the_list() {
+        let paging = |offset: &str, limit: &str| {
+            let query = pairs(&[("offset", offset), ("limit", limit)]);
+            Query::new(&query).paging(20)
+        };
+        assert_eq!(paging("0", "0").limit, 1);
+        assert_eq!(paging("0", "100").limit, 100);
+        assert_eq!(paging("0", "101").limit, 100);
+        assert_eq!(paging("0", "18446744073709551615").limit, 100);
+        assert_eq!(Query::default().paging(100).limit, 100, "no default is cut");
+        for unreadable in ["-1", "1.5", "abc", "", " 5", "18446744073709551616"] {
+            assert_eq!(paging("0", unreadable).limit, 20, "{unreadable:?}");
+            assert_eq!(paging(unreadable, "5").offset, 0, "{unreadable:?}");
+        }
+        let far = paging("18446744073709551615", "100");
+        assert!(far.window(&[1, 2, 3]).is_empty());
     }
 }

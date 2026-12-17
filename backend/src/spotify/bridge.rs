@@ -1,10 +1,11 @@
 //! Private stdio bridge. The shell owns its lifetime; no network listener or
 //! authentication tokens are exposed to other local applications.
-use super::api::{Query, SpotifyApiError};
+use super::api::{Query, SpotifyApiError, api_error};
 use super::session::{SessionConfig, Unavailable};
 use super::{SpotifyClient, device_login::PendingLogin, router};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -71,14 +72,16 @@ fn failure(id: u64, error: &anyhow::Error) -> Value {
 }
 
 /// The route path and query of a request: a path under the Web API, or a
-/// full Web API address such as a page's `next`.
+/// full Web API address such as a page's `next`. Any other path is the
+/// host's mistake, so it answers 400.
 fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String)>)> {
+    let invalid = || api_error(StatusCode::BAD_REQUEST, "Invalid Spotify request path");
     let url = if path.starts_with('/') {
         url::Url::parse(&format!("{WEB_API}{path}"))
     } else {
         url::Url::parse(path)
     }
-    .map_err(|_| anyhow!("Invalid Spotify request path"))?;
+    .map_err(|_| invalid())?;
     let route = url
         .path()
         .strip_prefix("/v1")
@@ -90,7 +93,7 @@ fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String
             && url.password().is_none()
             && url.port().is_none()
     }) else {
-        bail!("Invalid Spotify request path");
+        return Err(invalid());
     };
     let mut args: Vec<(String, String)> = url
         .query_pairs()
@@ -134,7 +137,8 @@ async fn token(client: Arc<SpotifyClient>) -> Result<Value> {
 }
 
 async fn web_request(client: Arc<SpotifyClient>, request: WebRequest) -> Result<Value> {
-    let method = http::Method::from_bytes(request.method.as_bytes())?;
+    let method = http::Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid request method"))?;
     let (path, query) = route_input(&request.path, &request.query)?;
     let body = (!request.body.is_null()).then_some(&request.body);
     router::route(&client, &method, &path, Query::new(&query), body).await
@@ -458,6 +462,139 @@ mod tests {
         assert_eq!(replies.len(), 1, "{replies:?}");
         assert!(replies[0].contains(r#""status":400"#), "{}", replies[0]);
     }
+    /// Sends each line and waits for its reply before the next one, because a
+    /// closed stdin drops the requests still in flight.
+    async fn replies_to(lines: &[&[u8]]) -> Vec<Value> {
+        let (host, served) = bridge(0);
+        let (read, mut write) = tokio::io::split(host);
+        let mut replies = BufReader::new(read).lines();
+        let mut answers = Vec::new();
+        for line in lines {
+            write.write_all(line).await.unwrap();
+            write.write_all(b"\n").await.unwrap();
+            let reply = tokio::time::timeout(Duration::from_secs(10), replies.next_line())
+                .await
+                .expect("the bridge must answer every line")
+                .unwrap()
+                .expect("the bridge must stay open");
+            answers.push(serde_json::from_str(&reply).unwrap());
+        }
+        write.shutdown().await.unwrap();
+        exits_within(1, served).await;
+        answers
+    }
+
+    #[tokio::test]
+    async fn a_line_that_is_no_request_gets_a_400_and_the_bridge_goes_on() {
+        let nested = format!(
+            r#"{{"id":1,"command":"request","body":{}{}}}"#,
+            "[".repeat(10_000),
+            "]".repeat(10_000)
+        );
+        let no_request: [&[u8]; 12] = [
+            b"",
+            b"not json",
+            b"[]",
+            b"null",
+            b"\xff\xfe",
+            b"{\"id\":1,\"command\":\"status\"}\0",
+            br#"{"command":"status"}"#,
+            br#"{"id":-1,"command":"status"}"#,
+            br#"{"id":"7","command":"status"}"#,
+            br#"{"id":1.5,"command":"status"}"#,
+            br#"{"id":18446744073709551616,"command":"status"}"#,
+            nested.as_bytes(),
+        ];
+        let unknown: [&[u8]; 4] = [
+            br#"{"id":5}"#,
+            br#"{"id":6,"command":"reboot"}"#,
+            br#"{"id":7,"command":"request","method":7}"#,
+            br#"{"id":8,"command":"cancel_request","request_id":"x"}"#,
+        ];
+        let mut lines = no_request.to_vec();
+        lines.extend(unknown);
+        lines.push(br#"{"id":9,"command":"cancel_request","request_id":18446744073709551615}"#);
+        let replies = replies_to(&lines).await;
+        for reply in &replies[..no_request.len()] {
+            assert_eq!(
+                (&reply["id"], &reply["status"], &reply["error"]),
+                (&json!(0), &json!(400), &json!("Invalid native request")),
+                "{reply}"
+            );
+        }
+        for (reply, id) in replies[no_request.len()..].iter().zip(5..=8) {
+            assert_eq!(
+                (&reply["id"], &reply["status"], &reply["error"]),
+                (
+                    &json!(id),
+                    &json!(400),
+                    &json!("Unknown native session command")
+                ),
+                "{reply}"
+            );
+        }
+        assert_eq!(
+            replies.last().unwrap(),
+            &json!({"type":"response","id":9,"status":200,"data":null,"error":""})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_bridge_cannot_route_gets_a_400() {
+        let replies = replies_to(&[
+            br#"{"id":1,"command":"request","method":"GET","path":"https://evil.test/v1/me"}"#,
+            br#"{"id":2,"command":"request","method":"GET","path":"me"}"#,
+            br#"{"id":3,"command":"request","method":"GE T","path":"/me"}"#,
+            br#"{"id":4,"command":"request"}"#,
+        ])
+        .await;
+        for (reply, id) in replies.iter().zip(1..) {
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["status"], 400, "{reply}");
+            assert_eq!(reply["data"], Value::Null, "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_request_path_only_reaches_the_web_api() {
+        let route = |path: &str| route_input(path, &Value::Null).map(|(route, _)| route);
+        assert_eq!(route("/me").unwrap(), "/me");
+        assert_eq!(route("https://api.spotify.com/v1/me#top").unwrap(), "/me");
+        assert_eq!(
+            route("//evil.test/v1/me").unwrap(),
+            "//evil.test/v1/me",
+            "a path that looks like a host is still only a path"
+        );
+        for refused in [
+            "",
+            "me",
+            "v1/me",
+            "http://api.spotify.com/v1/me",
+            "ftp://api.spotify.com/v1/me",
+            "file:///v1/me",
+            "https://api.spotify.com:8443/v1/me",
+            "https://user@api.spotify.com/v1/me",
+            "https://:secret@api.spotify.com/v1/me",
+            "https://api.spotify.com.evil.test/v1/me",
+            "https://evil.test/v1/me",
+            "https://evil.test/https://api.spotify.com/v1/me",
+            "https://api.spotify.com@evil.test/v1/me",
+            "https://api.spotify.com./v1/me",
+            "https://accounts.spotify.com/v1/me",
+            "https://127.0.0.1/v1/me",
+            "https://api.spotify.com/v2/me",
+            "https://api.spotify.com/v1",
+            "https://api.spotify.com/v1x/me",
+            "https://api.spotify.com/v1/../v2/me",
+            "https://api.spotify.com/v1/%2e%2e/v2/me",
+            "/../v2/me",
+            "/..\\..\\v2\\me",
+            "/%2e%2e/%2e%2e/etc/passwd",
+        ] {
+            assert!(route(refused).is_err(), "{refused:?}");
+        }
+    }
+
     #[test]
     fn a_refused_login_keeps_its_status() {
         use Unavailable::{NoLogin, NotPremium, Offline};

@@ -170,8 +170,9 @@ pub async fn playlist(session: &SpotifySession, id: &str) -> anyhow::Result<Valu
 }
 
 fn local_track(uri: &str) -> Value {
+    // A part is form-encoded, and a literal `&` would end it early.
     let decode = |part: &str| {
-        url::form_urlencoded::parse(format!("x={part}").as_bytes())
+        url::form_urlencoded::parse(format!("x={}", part.replace('&', "%26")).as_bytes())
             .next()
             .map(|(_, value)| value.into_owned())
             .unwrap_or_default()
@@ -183,7 +184,14 @@ fn local_track(uri: &str) -> Value {
             .map(|part| decode(part))
             .unwrap_or_default()
     };
-    let seconds: i64 = part(5).parse().unwrap_or(0);
+    // A length that is negative, unreadable or too large to count in
+    // milliseconds is unknown, which the Web API writes as 0.
+    let duration_ms = part(5)
+        .parse::<i64>()
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(1000))
+        .filter(|duration_ms| *duration_ms >= 0)
+        .unwrap_or(0);
     json!({
       "id": null,
       "uri": uri,
@@ -191,7 +199,7 @@ fn local_track(uri: &str) -> Value {
       "name": part(4),
       "artists": [{ "name": part(2), "external_urls": {} }],
       "album": { "name": part(3), "artists": [], "images": [], "external_urls": {} },
-      "duration_ms": seconds * 1000,
+      "duration_ms": duration_ms,
       "disc_number": 0,
       "track_number": 0,
       "explicit": false,
@@ -348,7 +356,11 @@ async fn post_changes(
 
 fn reorder_op(body: &Value, total: i32) -> anyhow::Result<Op> {
     let start = body["range_start"].as_i64().unwrap_or(-1);
-    let length = body["range_length"].as_i64().unwrap_or(1);
+    // Only a missing length means one item; any other non-integer is refused.
+    let length = match body.get("range_length") {
+        None | Some(Value::Null) => 1,
+        Some(length) => length.as_i64().unwrap_or(-1),
+    };
     let before = body["insert_before"].as_i64().unwrap_or(-1);
     if start < 0
         || length < 1
@@ -404,12 +416,8 @@ fn body_uris(body: Option<&Value>, key: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// `POST playlists/{id}/items` with `{"uris": [...]}`, added at the end.
-pub async fn add_items(
-    session: &SpotifySession,
-    id: &str,
-    body: Option<&Value>,
-) -> anyhow::Result<Value> {
+/// The uris an add request names; each must be a Spotify uri.
+fn added_uris(body: Option<&Value>) -> anyhow::Result<Vec<String>> {
     let uris: Vec<String> = body_uris(body, "uris")
         .iter()
         .filter_map(|uri| uri.as_str().map(str::to_string))
@@ -417,6 +425,22 @@ pub async fn add_items(
     if uris.is_empty() {
         return Err(api_error(StatusCode::BAD_REQUEST, "No uris"));
     }
+    if let Some(uri) = uris.iter().find(|uri| Uri::parse(uri).is_none()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported uri {uri}"),
+        ));
+    }
+    Ok(uris)
+}
+
+/// `POST playlists/{id}/items` with `{"uris": [...]}`, added at the end.
+pub async fn add_items(
+    session: &SpotifySession,
+    id: &str,
+    body: Option<&Value>,
+) -> anyhow::Result<Value> {
+    let uris = added_uris(body)?;
     let current = fetch_playlist(session, id, 0, 1).await?;
     let items = uris.iter().map(|uri| item(uri, true, None)).collect();
     let changes = list_changes(session, current.revision(), vec![add_op(items, None)]);
@@ -640,6 +664,156 @@ mod tests {
         })
         .unwrap();
         assert!(parsed.is_local);
+    }
+
+    #[test]
+    fn a_hostile_local_uri_still_becomes_a_track() {
+        let duration = |uri: &str| local_track(uri)["duration_ms"].clone();
+        assert_eq!(
+            duration("spotify:local:a:b:c:9223372036854775"),
+            9_223_372_036_854_775_000i64
+        );
+        for unknown in [
+            "spotify:local:a:b:c:9223372036854776",
+            "spotify:local:a:b:c:9223372036854775807",
+            "spotify:local:a:b:c:99999999999999999999",
+            "spotify:local:a:b:c:-5",
+            "spotify:local:a:b:c:-9223372036854775808",
+            "spotify:local:a:b:c:1.5",
+            "spotify:local:a:b:c:",
+            "spotify:local:a:b:c",
+            "spotify:local",
+            "",
+        ] {
+            assert_eq!(duration(unknown), 0, "{unknown:?}");
+        }
+        let broken = local_track("spotify:local:%FF:%ZZ:%:1");
+        assert_eq!(broken["artists"][0]["name"], "\u{fffd}");
+        assert_eq!(broken["album"]["name"], "%ZZ");
+        assert_eq!(broken["name"], "%");
+    }
+
+    #[test]
+    fn an_ampersand_in_a_local_uri_stays_in_the_name() {
+        let track = local_track("spotify:local:AC&DC:Back+in+Black:Hells+Bells+&+more:312");
+        assert_eq!(track["artists"][0]["name"], "AC&DC");
+        assert_eq!(track["name"], "Hells Bells & more");
+        assert_eq!(track["duration_ms"], 312_000);
+        let encoded = local_track("spotify:local:AC%26DC:a=b:c:1");
+        assert_eq!(encoded["artists"][0]["name"], "AC&DC");
+        assert_eq!(encoded["album"]["name"], "a=b");
+    }
+
+    #[test]
+    fn a_move_must_stay_inside_the_playlist() {
+        let op = |start: i64, length: i64, before: i64, total: i32| {
+            reorder_op(
+                &json!({ "range_start": start, "range_length": length, "insert_before": before }),
+                total,
+            )
+        };
+        let moved = op(0, 2, 3, 3).unwrap();
+        assert_eq!(
+            (
+                moved.mov.from_index(),
+                moved.mov.length(),
+                moved.mov.to_index()
+            ),
+            (0, 2, 3)
+        );
+        assert!(op(2, 1, 0, 3).is_ok());
+        assert!(op(0, 1, 0, 3).is_ok(), "a move onto its own start");
+        for (start, length, before, total) in [
+            (-1, 1, 0, 3),
+            (0, 0, 0, 3),
+            (0, -1, 0, 3),
+            (0, 4, 0, 3),
+            (3, 1, 0, 3),
+            (0, 1, -1, 3),
+            (0, 1, 4, 3),
+            (0, 3, 1, 3),
+            (0, 1, 0, 0),
+            (0, 1, 0, -1),
+            (i64::MAX, 1, 0, 3),
+            (0, i64::MAX, 0, 3),
+            (0, 1, i64::MAX, 3),
+            (i64::MIN, i64::MIN, i64::MIN, 3),
+            (i64::MAX, i64::MAX, i64::MAX, i32::MAX),
+            (1, i64::MAX, 2, i32::MAX),
+        ] {
+            assert!(
+                op(start, length, before, total).is_err(),
+                "{start} {length} {before} {total}"
+            );
+        }
+        for body in [
+            json!({}),
+            json!({ "range_start": "0", "insert_before": 1 }),
+            json!({ "range_start": 0.5, "insert_before": 1 }),
+            json!({ "range_start": 0, "insert_before": null }),
+            json!({ "range_start": 18446744073709551615u64, "insert_before": 1 }),
+        ] {
+            assert!(reorder_op(&body, 3).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_move_length_that_is_no_whole_number_is_refused() {
+        let op = |length: Value| {
+            reorder_op(
+                &json!({ "range_start": 0, "range_length": length, "insert_before": 3 }),
+                3,
+            )
+        };
+        assert_eq!(op(json!(null)).unwrap().mov.length(), 1, "the default");
+        assert_eq!(op(json!(2)).unwrap().mov.length(), 2);
+        for length in [
+            json!("2"),
+            json!(1.5),
+            json!(18446744073709551615u64),
+            json!([2]),
+            json!(true),
+        ] {
+            assert!(op(length.clone()).is_err(), "{length}");
+        }
+    }
+
+    #[test]
+    fn only_spotify_uris_are_added_to_a_playlist() {
+        let added = |uris: Value| added_uris(Some(&json!({ "uris": uris })));
+        assert_eq!(
+            added(json!([
+                "spotify:track:a",
+                "spotify:local:Artist:Album:Song:215"
+            ]))
+            .unwrap(),
+            vec!["spotify:track:a", "spotify:local:Artist:Album:Song:215"]
+        );
+        for refused in [
+            json!([""]),
+            json!(["spotify:track:"]),
+            json!(["spotify:track:a", "spotify::b"]),
+            json!(["https://open.spotify.com/track/a"]),
+            json!([]),
+            json!("spotify:track:a"),
+            json!(null),
+        ] {
+            assert!(added(refused.clone()).is_err(), "{refused}");
+        }
+        assert!(added_uris(None).is_err(), "no body");
+    }
+
+    #[test]
+    fn a_position_outside_the_playlist_removes_nothing() {
+        let contents = vec!["spotify:track:a".to_string(), "spotify:track:b".to_string()];
+        let entries = [
+            json!({ "uri": "spotify:track:a", "positions": [2, 99, 18446744073709551615u64, -1, 0.5, "0", null] }),
+            json!({ "uri": "spotify:track:b", "positions": "1" }),
+            json!({ "uri": 7 }),
+            json!({ "positions": [0] }),
+            json!(null),
+        ];
+        assert_eq!(removal_positions(&entries, &contents), vec![]);
     }
 
     #[test]

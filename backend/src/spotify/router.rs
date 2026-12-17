@@ -62,6 +62,10 @@ enum Route {
 impl Route {
     fn parse(method: &Method, path: &str) -> Option<Self> {
         let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+        // An empty segment would be an empty id, as in `albums//tracks`.
+        if segments.iter().any(|segment| segment.is_empty()) {
+            return None;
+        }
         let id = |id: &str| id.to_string();
         let route = match (method.as_str(), segments.as_slice()) {
             ("GET", ["me"]) => Self::Me,
@@ -252,6 +256,24 @@ mod tests {
         assert_eq!(Route::parse(&Method::GET, "me"), Some(Route::Me));
         assert_eq!(Route::parse(&Method::PUT, "me"), None);
         assert_eq!(Route::parse(&Method::GET, "me/unknown"), None);
+    }
+
+    #[test]
+    fn a_path_with_an_empty_id_is_no_route() {
+        assert!(Route::parse(&Method::GET, "/albums/4aawyAB9vmqN3uQ7FjRGTy/tracks/").is_some());
+        for path in [
+            "/albums//tracks",
+            "/artists//top-tracks",
+            "/artists//related-artists",
+            "/artists//albums",
+            "/shows//episodes",
+            "/playlists//items",
+            "/me//player",
+            "/",
+            "",
+        ] {
+            assert_eq!(Route::parse(&Method::GET, path), None, "{path:?}");
+        }
     }
 
     fn client(label: &str) -> (SpotifyClient, std::path::PathBuf) {

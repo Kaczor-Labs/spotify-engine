@@ -165,6 +165,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_hostile_version_line_names_no_version_or_no_build_time() {
+        assert!(parse_version(&format!("soloist {}", "1".repeat(32))).is_some());
+        for junk in [
+            format!("soloist {}", "1".repeat(33)),
+            "soloist 2.1/../../etc".into(),
+            "soloist 2.1\u{0}".into(),
+            "soloist wersja-ą".into(),
+            "soloist \"2.1\"".into(),
+            "\nsoloist 2.1".into(),
+            " ".into(),
+        ] {
+            assert_eq!(parse_version(&junk), None, "{junk:?}");
+        }
+        for stamp in ["-1", "1.5", "0x10", "18446744073709551616", "１２３"] {
+            let line = format!("soloist 2.1 build {stamp}");
+            assert_eq!(parse_version(&line).unwrap().built_at, None, "{stamp}");
+        }
+        assert_eq!(
+            parse_version("soloist 2.1 build 18446744073709551615")
+                .unwrap()
+                .built_at,
+            Some(u64::MAX)
+        );
+        assert_eq!(parse_version("soloist 2.1 built 5").unwrap().built_at, None);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn only_one_exact_team_identifier_line_names_the_signer() {

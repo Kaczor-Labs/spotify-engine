@@ -32,11 +32,12 @@ pub struct SessionConfig {
     pub device_name: String,
 }
 
-/// A device name Spotify accepts: 1 to 64 printable characters.
+/// A device name this engine passes on: 1 to 64 bytes with no control
+/// character, so fewer characters when they are not ASCII.
 pub fn valid_device_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-        anyhow::bail!("the device name must contain 1 to 64 printable characters");
+        anyhow::bail!("the device name must be 1 to 64 bytes long with no control character");
     }
     Ok(name.to_string())
 }
@@ -534,5 +535,16 @@ mod tests {
         assert!(valid_device_name(" ").is_err());
         assert!(valid_device_name(&"x".repeat(65)).is_err());
         assert!(valid_device_name("a\nb").is_err());
+    }
+
+    #[test]
+    fn a_device_name_is_bounded_in_bytes_and_holds_no_control_character() {
+        assert!(valid_device_name(&"x".repeat(64)).is_ok());
+        assert!(valid_device_name(&"ą".repeat(32)).is_ok(), "64 bytes");
+        assert!(valid_device_name(&"ą".repeat(33)).is_err(), "66 bytes");
+        assert!(valid_device_name(&format!(" {} ", "x".repeat(64))).is_ok());
+        for refused in ["", "\t", "a\0b", "a\u{7f}b", "a\u{1b}[31mb", "a\u{85}b"] {
+            assert!(valid_device_name(refused).is_err(), "{refused:?}");
+        }
     }
 }

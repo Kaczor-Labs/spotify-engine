@@ -193,12 +193,15 @@ impl Player {
     }
 
     /// Takes a new position anchor; a jump away from where the old one would
-    /// be by now is reported as `Seeked`.
+    /// be by now is reported as `Seeked`, at the position `Position` gives.
+    /// A position before the start counts as the start, so playback runs on
+    /// from there at once.
     fn move_to(&mut self, new: Option<PlaybackClock>) -> Option<Time> {
-        let new = new?;
+        let mut new = new?;
+        new.position_ms = new.position_ms.max(0);
         let jumped = new.position_ms.abs_diff(self.clock.at(new.timestamp_ms)) > SEEK_TOLERANCE_MS;
         self.clock = new;
-        jumped.then(|| time_from_millis(new.position_ms))
+        jumped.then(|| time_from_millis(self.position_ms(new.timestamp_ms)))
     }
 
     fn changes(&self, before: &Self) -> Vec<Property> {
@@ -600,6 +603,98 @@ mod tests {
             NOW,
         );
         assert_eq!(seek.seeked, Some(Time::from_millis(120_000)));
+    }
+
+    #[test]
+    fn a_hostile_position_never_leaves_the_track() {
+        for position in [
+            json!(-5_000),
+            json!(-1),
+            json!(210_001),
+            json!(i64::MIN),
+            json!(u64::MAX),
+            json!(-1e300),
+            json!(1e300),
+        ] {
+            for timestamp in [json!(NOW), json!(i64::MIN), json!(u64::MAX), json!(-1e300)] {
+                for speed in [json!(1.0), json!(-1.0), json!(1e300), json!("fast")] {
+                    let mut player = playing();
+                    let update = player.apply_at(
+                        &json!({
+                          "type": "position_sync",
+                          "position": {
+                            "position_ms": position, "timestamp_ms": timestamp, "speed": speed,
+                          },
+                        }),
+                        NOW,
+                    );
+                    let label = format!("{position} {timestamp} {speed}");
+                    for now in [i64::MIN, NOW, NOW + 1_000, i64::MAX] {
+                        let at = player.position_ms(now);
+                        assert!((0..=210_000).contains(&at), "{label}: {at}");
+                    }
+                    if let Some(seeked) = update.seeked {
+                        let at = seeked.as_millis();
+                        assert!((0..=210_000).contains(&at), "{label}: seeked to {at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_position_before_the_start_counts_as_the_start() {
+        let sync = |position_ms: i64, timestamp_ms: i64, speed: f64| {
+            json!({
+              "type": "position_sync",
+              "position": {
+                "position_ms": position_ms, "timestamp_ms": timestamp_ms, "speed": speed,
+              },
+            })
+        };
+        let mut player = playing();
+        assert_eq!(
+            player.apply_at(&sync(0, NOW, 0.0), NOW).seeked,
+            Some(Time::from_millis(0))
+        );
+        assert_eq!(
+            player.apply_at(&sync(-5_000, NOW, 0.0), NOW).seeked,
+            None,
+            "already at the start"
+        );
+        player.apply_at(&sync(-5_000, NOW, 1.0), NOW);
+        assert_eq!(
+            player.position_ms(NOW + 2_000),
+            2_000,
+            "playback runs on from the start at once"
+        );
+        assert_eq!(
+            player
+                .apply_at(&sync(2_000, NOW + 2_000, 1.0), NOW + 2_000)
+                .seeked,
+            None,
+            "the clock explains this position"
+        );
+    }
+
+    #[test]
+    fn a_position_that_is_no_number_is_ignored() {
+        for position in [
+            json!(null),
+            json!("45000"),
+            json!([1]),
+            json!({ "position_ms": "1", "timestamp_ms": NOW }),
+            json!({ "position_ms": 1 }),
+            json!({ "timestamp_ms": NOW }),
+        ] {
+            let mut player = playing();
+            let update = player.apply_at(
+                &json!({ "type": "position_sync", "position": position }),
+                NOW,
+            );
+            assert_eq!(update.seeked, None, "{position}");
+            assert_eq!(player.position_ms(NOW), 45_000, "{position}");
+        }
     }
 
     #[test]

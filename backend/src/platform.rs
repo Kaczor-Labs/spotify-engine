@@ -90,4 +90,25 @@ mod tests {
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn a_playback_clock_saturates_at_the_edges() {
+        let clock = |position_ms, timestamp_ms, speed| PlaybackClock {
+            position_ms,
+            timestamp_ms,
+            speed,
+        };
+        assert_eq!(clock(i64::MAX, 0, 8.0).at(i64::MAX), i64::MAX);
+        assert_eq!(clock(i64::MIN, i64::MAX, 1.0).at(i64::MIN), i64::MIN);
+        assert_eq!(clock(5, i64::MIN, 1.0).at(i64::MAX), i64::MAX);
+        assert_eq!(clock(5, 100, 1.0).at(50), 5, "a clock behind the timestamp");
+        assert_eq!(clock(5, 0, f64::NAN).at(1_000), 5);
+        assert_eq!(clock(5, 0, f64::INFINITY).at(1_000), i64::MAX);
+
+        assert_eq!(clock(-7, 0, 0.0).within(0, 100), 0);
+        assert_eq!(clock(500, 0, 0.0).within(0, 100), 100);
+        assert_eq!(clock(500, 0, 0.0).within(0, 0), 500, "an unknown length");
+        assert_eq!(clock(500, 0, 0.0).within(0, -3), 500, "a negative length");
+        assert_eq!(clock(i64::MAX, 0, 8.0).within(i64::MAX, i64::MAX), i64::MAX);
+    }
 }

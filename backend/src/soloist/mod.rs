@@ -70,9 +70,11 @@ pub enum Freshness {
     Expired,
 }
 
-/// Seconds until the build expires; negative once it has.
+/// Seconds until the build expires; negative once it has. Counted wide, so
+/// no build time or clock wraps, and then held to what an `i64` holds.
 fn remaining_secs(built_at: u64, now: u64) -> i64 {
-    (built_at.saturating_add(BUILD_LIFETIME_SECS) as i64).saturating_sub(now as i64)
+    let left = i128::from(built_at) + i128::from(BUILD_LIFETIME_SECS) - i128::from(now);
+    i64::try_from(left).unwrap_or(if left < 0 { i64::MIN } else { i64::MAX })
 }
 
 pub fn days_left(built_at: u64, now: u64) -> i64 {
@@ -266,7 +268,7 @@ impl Installer<'_> {
             build: local.map(|local| BuildReport {
                 bad: trial.is_bad(&local.id),
                 days_left: days_left(local.meta.built_at, self.now),
-                expires_at: local.meta.built_at + BUILD_LIFETIME_SECS,
+                expires_at: local.meta.built_at.saturating_add(BUILD_LIFETIME_SECS),
                 built_at: local.meta.built_at,
                 artifact: local.meta.artifact,
                 version: local.meta.version,
@@ -563,6 +565,51 @@ mod tests {
             Freshness::Fresh,
             "a clock behind the build"
         );
+    }
+
+    #[test]
+    fn a_build_time_or_a_clock_at_the_edge_never_wraps() {
+        let edges = [i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX];
+        for built_at in edges {
+            assert_eq!(freshness(built_at, BUILT), Freshness::Fresh, "{built_at}");
+            assert!(days_left(built_at, BUILT) > 90, "{built_at}");
+        }
+        for now in edges {
+            assert_eq!(freshness(BUILT, now), Freshness::Expired, "{now}");
+            assert!(days_left(BUILT, now) < 0, "{now}");
+        }
+    }
+
+    #[test]
+    fn the_time_left_is_exact_when_the_build_and_the_clock_share_an_edge() {
+        for edge in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(freshness(edge, edge), Freshness::Fresh, "{edge}");
+            assert_eq!(days_left(edge, edge), 90, "{edge}");
+        }
+        assert_eq!(days_left(u64::MAX, u64::MAX - 100 * DAY), 190);
+        assert_eq!(days_left(u64::MAX - 100 * DAY, u64::MAX), -10);
+    }
+
+    #[tokio::test]
+    async fn a_build_time_at_the_edge_still_gives_a_report() {
+        let root = test_dir("edge");
+        let store = Store::at(root.join("data"));
+        let server = server(publish("1.0", "\"v1\"")).await;
+        let installed = installer(&store, BUILT)
+            .ensure(&source(&server), false)
+            .await
+            .unwrap();
+        let id = installed.build.unwrap().sha256;
+        let path = store.build_dir(&id).join("build.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta["built_at"] = u64::MAX.into();
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let report = installer(&store, BUILT).check();
+        assert_eq!(report.status, Status::Ok);
+        assert_eq!(report.build.unwrap().expires_at, u64::MAX);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

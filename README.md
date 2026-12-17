@@ -108,7 +108,7 @@ The host starts it on demand and talks newline-delimited JSON on stdin and stdou
 | `cancel_request` | Aborts the request named by `request_id`. |
 | `token` | Returns a short-lived access token for this login. |
 
-A response carries the HTTP-like `status`: `401` without a login, `403` when the account is not Premium, `503` when Spotify cannot be reached.
+A response carries the HTTP-like `status`: `400` for a line or a request the engine cannot read, `401` without a login, `403` when the account is not Premium, `503` when Spotify cannot be reached.
 
 To start a playlist at a track on the Soloist device, name the device and the position:
 

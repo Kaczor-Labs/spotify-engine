@@ -246,3 +246,45 @@ fn installer(store: &soloist::Store) -> soloist::Installer<'_> {
         now: now(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once(&"omarchy-spotify-backend").chain(args))
+    }
+
+    #[test]
+    fn the_idle_timeout_is_whole_seconds_up_to_a_year() {
+        for accepted in ["0", "300", "31536000"] {
+            assert!(
+                parse(&["session", "--idle-timeout", accepted]).is_ok(),
+                "{accepted}"
+            );
+        }
+        for refused in ["31536001", "18446744073709551616", "-1", "1.5", "5s", ""] {
+            assert!(
+                parse(&["session", "--idle-timeout", refused]).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn options_that_contradict_each_other_are_refused() {
+        assert!(parse(&["soloist", "ensure", "--check-only"]).is_ok());
+        assert!(parse(&["soloist", "ensure", "--check-only", "--launch"]).is_err());
+        #[cfg(target_os = "linux")]
+        assert!(
+            parse(&[
+                "mpris",
+                "--ws-url",
+                "ws://127.0.0.1:9090",
+                "--soloist-data-dir",
+                "/nowhere",
+            ])
+            .is_err()
+        );
+    }
+}
