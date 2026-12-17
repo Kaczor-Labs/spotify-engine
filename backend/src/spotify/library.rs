@@ -401,6 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn a_uri_without_a_kind_or_an_id_belongs_to_no_set() {
+        for refused in [
+            "spotify:track:",
+            "spotify:artist:",
+            "spotify::x",
+            "track:x",
+            "",
+        ] {
+            assert_eq!(set_for(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
     fn uris_come_from_the_body_before_the_query() {
         let query = pairs(&[("uris", "spotify:track:a,spotify:track:b")]);
         assert_eq!(uris_from(Query::new(&query), None).len(), 2);

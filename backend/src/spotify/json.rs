@@ -10,7 +10,8 @@ use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Episode, Show, Track};
 use serde_json::{Map, Value, json};
 
-/// A `spotify:<kind>:<id>` uri; the id is everything after the kind.
+/// A `spotify:<kind>:<id>` uri; the id is everything after the kind. Neither
+/// part is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Uri<'a> {
     pub kind: &'a str,
@@ -20,7 +21,7 @@ pub struct Uri<'a> {
 impl<'a> Uri<'a> {
     pub fn parse(uri: &'a str) -> Option<Self> {
         let (kind, id) = uri.strip_prefix("spotify:")?.split_once(':')?;
-        Some(Self { kind, id })
+        (!kind.is_empty() && !id.is_empty()).then_some(Self { kind, id })
     }
 }
 
@@ -359,6 +360,37 @@ mod tests {
         let page = page(vec![], usize::MAX, usize::MAX, 3, &url);
         assert_eq!(page["next"], Value::Null);
         assert_eq!(page["total"], 3);
+    }
+
+    #[test]
+    fn a_uri_needs_the_spotify_prefix_a_kind_and_an_id() {
+        assert_eq!(
+            Uri::parse("spotify:track:abc"),
+            Some(Uri {
+                kind: "track",
+                id: "abc"
+            })
+        );
+        assert_eq!(
+            Uri::parse("spotify:user:a:playlist:b").map(|uri| uri.id),
+            Some("a:playlist:b"),
+            "the id is everything after the kind"
+        );
+        for refused in [
+            "",
+            "spotify",
+            "spotify:",
+            "spotify::",
+            "spotify:track",
+            "spotify:track:",
+            "spotify::abc",
+            "track:abc",
+            "Spotify:track:abc",
+            " spotify:track:abc",
+            "https://open.spotify.com/track/abc",
+        ] {
+            assert_eq!(Uri::parse(refused), None, "{refused:?}");
+        }
     }
 
     #[test]
