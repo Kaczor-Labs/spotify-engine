@@ -501,8 +501,10 @@ pub async fn play(
     query: Query<'_>,
     body: Option<&Value>,
 ) -> anyhow::Result<Value> {
+    // A bad body is refused before any device lookup.
+    let play = play_command(body)?;
     let target = resolve_target(session, query).await?;
-    let command = match play_command(body)? {
+    let command = match play {
         Some(play) => play,
         None => {
             let observer = target.observer.as_ref();
@@ -707,6 +709,21 @@ mod tests {
             let status = error.downcast::<SpotifyApiError>().unwrap().status;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_bad_play_body_is_refused_before_any_device_lookup() {
+        let session = SpotifySession::unconnected();
+        let body = json!({ "context_uri": "not-a-uri" });
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            play(&session, Query::default(), Some(&body)),
+        )
+        .await
+        .expect("the body is checked first")
+        .unwrap_err();
+        let status = error.downcast::<SpotifyApiError>().unwrap().status;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

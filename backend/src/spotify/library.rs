@@ -125,13 +125,14 @@ async fn entries(session: &SpotifySession, set: &'static str) -> anyhow::Result<
         read_pages(|token| async move { api.collection_page(set, &token, PAGE_SIZE).await })
             .await?;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.added_at));
-    if !complete {
-        log::warn!("the {set} set is longer than {MAX_PAGES} pages; it is not cached");
-    } else if let Some(cache) = cache.as_deref_mut() {
-        *cache = Some(CachedSet {
+    if let Some(cache) = cache.as_deref_mut() {
+        *cache = complete.then(|| CachedSet {
             entries: entries.clone(),
             fetched: Instant::now(),
         });
+    }
+    if !complete {
+        log::warn!("the {set} set is longer than {MAX_PAGES} pages; it is not cached");
     }
     Ok(entries)
 }

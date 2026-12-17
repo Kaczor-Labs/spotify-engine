@@ -601,8 +601,15 @@ async fn add_to_rootlist(
         current.revision(),
         vec![add_op(vec![item(uri, true, public)], Some(0))],
     );
-    session.api().post_rootlist_changes(&changes).await?;
+    post_rootlist(session, &changes).await
+}
+
+/// Sends an edit of the user's list, which is read again next time, even
+/// after a failed or timed-out edit that may have landed.
+async fn post_rootlist(session: &SpotifySession, changes: &ListChanges) -> anyhow::Result<()> {
+    let sent = session.api().post_rootlist_changes(changes).await;
     forget_rootlist(session).await;
+    sent?;
     Ok(())
 }
 
@@ -627,9 +634,7 @@ pub async fn unlist(session: &SpotifySession, uri: &str) -> anyhow::Result<()> {
         current.revision(),
         vec![remove_op(index as i32, uri)],
     );
-    session.api().post_rootlist_changes(&changes).await?;
-    forget_rootlist(session).await;
-    Ok(())
+    post_rootlist(session, &changes).await
 }
 
 #[cfg(test)]

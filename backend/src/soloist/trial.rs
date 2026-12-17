@@ -93,8 +93,8 @@ impl Trial {
         else {
             return (Verdict::Ignored, None);
         };
-        let record = self.builds.entry(build.clone()).or_default();
         if now.saturating_sub(launched_at) >= EARLY_EXIT_SECS {
+            let record = self.builds.entry(build.clone()).or_default();
             record.proven = true;
             record.early_crashes = 0;
             return (Verdict::Proven, Some(build));
@@ -102,6 +102,7 @@ impl Trial {
         if !crashed {
             return (Verdict::Clean, Some(build));
         }
+        let record = self.builds.entry(build.clone()).or_default();
         record.early_crashes = record.early_crashes.saturating_add(1);
         let limit = if record.proven {
             BAD_AFTER_PROVEN
@@ -206,7 +207,7 @@ mod tests {
     fn a_clean_early_exit_or_an_unknown_run_counts_nothing() {
         let mut trial = Trial::default();
         assert_eq!(run(&mut trial, "new", 0, 5, false), Verdict::Clean);
-        assert_eq!(trial.builds.get("new").map_or(0, |r| r.early_crashes), 0);
+        assert!(!trial.builds.contains_key("new"), "no empty record");
         assert_eq!(
             trial.exited(true, 50, |_| None),
             (Verdict::Ignored, None),
