@@ -32,6 +32,18 @@ fn set_for(uri: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a uri names a playlist. The user's playlist list holds those, not
+/// a collection set.
+fn is_playlist(uri: &str) -> bool {
+    matches!(
+        Uri::parse(uri),
+        Some(Uri {
+            kind: "playlist",
+            ..
+        })
+    )
+}
+
 #[derive(Clone)]
 struct Entry {
     uri: String,
@@ -309,7 +321,7 @@ pub async fn contains(session: &SpotifySession, query: Query<'_>) -> anyhow::Res
     for (index, uri) in uris.iter().enumerate() {
         match set_for(uri) {
             Some(set) => by_set.entry(set).or_default().push(index),
-            None if uri.starts_with("spotify:playlist:") => playlist_indexes.push(index),
+            None if is_playlist(uri) => playlist_indexes.push(index),
             None => {}
         }
     }
@@ -350,7 +362,7 @@ pub async fn write(
     for uri in uris {
         match set_for(&uri) {
             Some(set) => by_set.entry(set).or_default().push(uri),
-            None if uri.starts_with("spotify:playlist:") => playlist_uris.push(uri),
+            None if is_playlist(&uri) => playlist_uris.push(uri),
             None => {
                 return Err(api_error(
                     StatusCode::BAD_REQUEST,
@@ -410,6 +422,21 @@ mod tests {
             "",
         ] {
             assert_eq!(set_for(refused), None, "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_playlist_uri_needs_an_id_too() {
+        assert!(is_playlist("spotify:playlist:37i9dQZF1DXcBWIGoYBM5M"));
+        for refused in [
+            "spotify:playlist:",
+            "spotify:playlist",
+            "spotify:playlists:x",
+            "spotify:track:x",
+            "playlist:x",
+            "",
+        ] {
+            assert!(!is_playlist(refused), "{refused:?}");
         }
     }
 
