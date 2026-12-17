@@ -193,12 +193,12 @@ impl Player {
     }
 
     /// Takes a new position anchor; a jump away from where the old one would
-    /// be by now is reported as `Seeked`.
+    /// be by now is reported as `Seeked`, at the position `Position` gives.
     fn move_to(&mut self, new: Option<PlaybackClock>) -> Option<Time> {
         let new = new?;
         let jumped = new.position_ms.abs_diff(self.clock.at(new.timestamp_ms)) > SEEK_TOLERANCE_MS;
         self.clock = new;
-        jumped.then(|| time_from_millis(new.position_ms))
+        jumped.then(|| time_from_millis(self.position_ms(new.timestamp_ms)))
     }
 
     fn changes(&self, before: &Self) -> Vec<Property> {
@@ -600,6 +600,43 @@ mod tests {
             NOW,
         );
         assert_eq!(seek.seeked, Some(Time::from_millis(120_000)));
+    }
+
+    #[test]
+    fn a_hostile_position_never_leaves_the_track() {
+        for position in [
+            json!(-5_000),
+            json!(-1),
+            json!(210_001),
+            json!(i64::MIN),
+            json!(u64::MAX),
+            json!(-1e300),
+            json!(1e300),
+        ] {
+            for timestamp in [json!(NOW), json!(i64::MIN), json!(u64::MAX), json!(-1e300)] {
+                for speed in [json!(1.0), json!(-1.0), json!(1e300), json!("fast")] {
+                    let mut player = playing();
+                    let update = player.apply_at(
+                        &json!({
+                          "type": "position_sync",
+                          "position": {
+                            "position_ms": position, "timestamp_ms": timestamp, "speed": speed,
+                          },
+                        }),
+                        NOW,
+                    );
+                    let label = format!("{position} {timestamp} {speed}");
+                    for now in [i64::MIN, NOW, NOW + 1_000, i64::MAX] {
+                        let at = player.position_ms(now);
+                        assert!((0..=210_000).contains(&at), "{label}: {at}");
+                    }
+                    if let Some(seeked) = update.seeked {
+                        let at = seeked.as_millis();
+                        assert!((0..=210_000).contains(&at), "{label}: seeked to {at}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
