@@ -70,11 +70,11 @@ pub enum Freshness {
     Expired,
 }
 
-/// Seconds until the build expires; negative once it has. A time past the
-/// end of `i64` counts as its last second, so it never wraps into the past.
+/// Seconds until the build expires; negative once it has. Counted wide, so
+/// no build time or clock wraps, and then held to what an `i64` holds.
 fn remaining_secs(built_at: u64, now: u64) -> i64 {
-    let second = |time: u64| i64::try_from(time).unwrap_or(i64::MAX);
-    second(built_at.saturating_add(BUILD_LIFETIME_SECS)).saturating_sub(second(now))
+    let left = i128::from(built_at) + i128::from(BUILD_LIFETIME_SECS) - i128::from(now);
+    i64::try_from(left).unwrap_or(if left < 0 { i64::MIN } else { i64::MAX })
 }
 
 pub fn days_left(built_at: u64, now: u64) -> i64 {
@@ -578,6 +578,16 @@ mod tests {
             assert_eq!(freshness(BUILT, now), Freshness::Expired, "{now}");
             assert!(days_left(BUILT, now) < 0, "{now}");
         }
+    }
+
+    #[test]
+    fn the_time_left_is_exact_when_the_build_and_the_clock_share_an_edge() {
+        for edge in [0, i64::MAX as u64, i64::MAX as u64 + 1, u64::MAX] {
+            assert_eq!(freshness(edge, edge), Freshness::Fresh, "{edge}");
+            assert_eq!(days_left(edge, edge), 90, "{edge}");
+        }
+        assert_eq!(days_left(u64::MAX, u64::MAX - 100 * DAY), 190);
+        assert_eq!(days_left(u64::MAX - 100 * DAY, u64::MAX), -10);
     }
 
     #[tokio::test]
