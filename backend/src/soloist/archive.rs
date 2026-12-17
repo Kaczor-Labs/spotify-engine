@@ -34,7 +34,7 @@ fn inside(path: &Path) -> Result<Option<PathBuf>> {
 pub fn extract(archive: impl Read, dest: &Path, limit: u64) -> Result<u64> {
     // The decompressed stream is cut off as well, so padding and headers
     // cannot grow without bound either.
-    let unpacked = flate2::read::GzDecoder::new(archive).take(limit + FRAMING_BYTES);
+    let unpacked = flate2::read::GzDecoder::new(archive).take(limit.saturating_add(FRAMING_BYTES));
     let mut written = 0u64;
     for (index, entry) in tar::Archive::new(unpacked)
         .entries()
@@ -256,6 +256,13 @@ pub mod tests {
 
         let (root, result) = unpack(&entries(MAX_ENTRIES + 1), 1024);
         assert!(result.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_largest_limit_does_not_overflow() {
+        let (root, result) = unpack(&[Entry::File("one", b"x", 0o644)], u64::MAX);
+        assert_eq!(result.unwrap(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 
