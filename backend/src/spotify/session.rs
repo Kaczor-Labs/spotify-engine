@@ -535,4 +535,15 @@ mod tests {
         assert!(valid_device_name(&"x".repeat(65)).is_err());
         assert!(valid_device_name("a\nb").is_err());
     }
+
+    #[test]
+    fn a_device_name_is_bounded_in_bytes_and_holds_no_control_character() {
+        assert!(valid_device_name(&"x".repeat(64)).is_ok());
+        assert!(valid_device_name(&"ą".repeat(32)).is_ok(), "64 bytes");
+        assert!(valid_device_name(&"ą".repeat(33)).is_err(), "66 bytes");
+        assert!(valid_device_name(&format!(" {} ", "x".repeat(64))).is_ok());
+        for refused in ["", "\t", "a\0b", "a\u{7f}b", "a\u{1b}[31mb", "a\u{85}b"] {
+            assert!(valid_device_name(refused).is_err(), "{refused:?}");
+        }
+    }
 }

@@ -100,6 +100,8 @@ pub mod tests {
         Symlink(&'a str, &'a str),
         Hardlink(&'a str, &'a str),
         Directory(&'a str),
+        /// An entry that is neither a file, a directory nor a link.
+        Special(&'a str, EntryType),
     }
 
     pub fn tarball(entries: &[Entry]) -> Vec<u8> {
@@ -139,6 +141,14 @@ pub mod tests {
                     header.set_size(0);
                     header.set_mode(0o755);
                     header.set_entry_type(EntryType::Directory);
+                    builder
+                        .append_data(&mut header, name, std::io::empty())
+                        .unwrap();
+                }
+                Entry::Special(name, kind) => {
+                    header.set_size(0);
+                    header.set_mode(0o666);
+                    header.set_entry_type(*kind);
                     builder
                         .append_data(&mut header, name, std::io::empty())
                         .unwrap();
@@ -211,6 +221,53 @@ pub mod tests {
             assert!(fs::symlink_metadata(root.join("tree/link")).is_err());
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn a_device_or_a_pipe_is_refused() {
+        for kind in [EntryType::Fifo, EntryType::Char, EntryType::Block] {
+            let (root, result) = unpack(&[Entry::Special("node", kind)], 1024);
+            assert!(result.is_err(), "{kind:?}");
+            assert!(fs::symlink_metadata(root.join("tree/node")).is_err());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_name_is_refused_unless_it_is_the_folder_itself() {
+        let (root, result) = unpack(&[Entry::RawFile(b"./", b"x")], 1024);
+        assert!(result.is_err());
+        assert!(fs::read_dir(root.join("tree")).unwrap().next().is_none());
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, result) = unpack(&[Entry::Directory("./"), Entry::Directory(".")], 1024);
+        assert_eq!(result.unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_number_of_entries_is_bounded() {
+        // The folder itself counts as an entry and writes nothing.
+        let entries =
+            |count: usize| -> Vec<Entry> { (0..count).map(|_| Entry::Directory("./")).collect() };
+        let (root, result) = unpack(&entries(MAX_ENTRIES), 1024);
+        assert_eq!(result.unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, result) = unpack(&entries(MAX_ENTRIES + 1), 1024);
+        assert!(result.is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_limit_of_zero_takes_only_empty_files() {
+        let (root, result) = unpack(&[Entry::File("empty", b"", 0o644)], 0);
+        assert_eq!(result.unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
+
+        let (root, result) = unpack(&[Entry::File("one", b"x", 0o644)], 0);
+        assert!(result.is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

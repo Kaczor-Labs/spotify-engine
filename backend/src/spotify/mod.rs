@@ -100,3 +100,16 @@ async fn response_bytes(
     }
     Ok(body.freeze())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_printed_notice_is_the_notice_file() {
+        assert_eq!(
+            LICENSE_NOTICE.trim_end(),
+            include_str!("../../../THIRD_PARTY_NOTICES.md").trim_end()
+        );
+    }
+}

@@ -733,6 +733,36 @@ mod tests {
         assert_eq!(progress_ms(&cluster, 9000), 5000, "capped at the duration");
     }
 
+    #[test]
+    fn a_hostile_player_state_never_reports_a_position_outside_the_track() {
+        for position in [i64::MIN, -1, 5_001, i64::MAX] {
+            for timestamp in [i64::MIN, 0, i64::MAX] {
+                for speed in [f64::NAN, f64::NEG_INFINITY, -1.0, 0.0, 1e300, f64::INFINITY] {
+                    let mut cluster = Cluster::new();
+                    let state = cluster.player_state.mut_or_insert_default();
+                    state.position_as_of_timestamp = position;
+                    state.timestamp = timestamp;
+                    state.playback_speed = speed;
+                    state.is_playing = true;
+                    let label = format!("{position} {timestamp} {speed}");
+                    for now in [i64::MIN, 3_000, i64::MAX] {
+                        state_duration(&mut cluster, 5_000);
+                        let at = progress_ms(&cluster, now);
+                        assert!((0..=5_000).contains(&at), "{label}: {at}");
+                        for unknown in [0, -1, i64::MIN] {
+                            state_duration(&mut cluster, unknown);
+                            assert!(progress_ms(&cluster, now) >= 0, "{label} {unknown}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn state_duration(cluster: &mut Cluster, duration: i64) {
+        cluster.player_state.mut_or_insert_default().duration = duration;
+    }
+
     fn device(name: &str, device_type: DeviceType, hidden: bool) -> DeviceInfo {
         DeviceInfo {
             name: name.to_string(),

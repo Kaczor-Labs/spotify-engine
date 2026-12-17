@@ -159,6 +159,15 @@ mod tests {
     }
 
     #[test]
+    fn a_clock_that_ran_backwards_counts_as_an_early_exit() {
+        let mut trial = Trial::default();
+        trial.launch("new", 1_000);
+        assert_eq!(trial.exited(true, 10), Verdict::EarlyCrash);
+        trial.launch("new", u64::MAX);
+        assert_eq!(trial.exited(true, 0), Verdict::Bad);
+    }
+
+    #[test]
     fn a_proven_build_gets_a_third_chance() {
         let mut trial = Trial::default();
         assert_eq!(run(&mut trial, "old", 0, 60, true), Verdict::Proven);

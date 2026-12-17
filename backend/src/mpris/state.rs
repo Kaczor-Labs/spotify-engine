@@ -603,6 +603,26 @@ mod tests {
     }
 
     #[test]
+    fn a_position_that_is_no_number_is_ignored() {
+        for position in [
+            json!(null),
+            json!("45000"),
+            json!([1]),
+            json!({ "position_ms": "1", "timestamp_ms": NOW }),
+            json!({ "position_ms": 1 }),
+            json!({ "timestamp_ms": NOW }),
+        ] {
+            let mut player = playing();
+            let update = player.apply_at(
+                &json!({ "type": "position_sync", "position": position }),
+                NOW,
+            );
+            assert_eq!(update.seeked, None, "{position}");
+            assert_eq!(player.position_ms(NOW), 45_000, "{position}");
+        }
+    }
+
+    #[test]
     fn a_logout_or_a_lost_connection_stops_the_player() {
         let mut player = playing();
         let update = player.apply_at(&json!({ "type": "auth_state", "logged_in": false }), NOW);

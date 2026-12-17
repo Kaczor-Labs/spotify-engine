@@ -643,6 +643,72 @@ mod tests {
     }
 
     #[test]
+    fn a_move_must_stay_inside_the_playlist() {
+        let op = |start: i64, length: i64, before: i64, total: i32| {
+            reorder_op(
+                &json!({ "range_start": start, "range_length": length, "insert_before": before }),
+                total,
+            )
+        };
+        let moved = op(0, 2, 3, 3).unwrap();
+        assert_eq!(
+            (
+                moved.mov.from_index(),
+                moved.mov.length(),
+                moved.mov.to_index()
+            ),
+            (0, 2, 3)
+        );
+        assert!(op(2, 1, 0, 3).is_ok());
+        assert!(op(0, 1, 0, 3).is_ok(), "a move onto its own start");
+        for (start, length, before, total) in [
+            (-1, 1, 0, 3),
+            (0, 0, 0, 3),
+            (0, -1, 0, 3),
+            (0, 4, 0, 3),
+            (3, 1, 0, 3),
+            (0, 1, -1, 3),
+            (0, 1, 4, 3),
+            (0, 3, 1, 3),
+            (0, 1, 0, 0),
+            (0, 1, 0, -1),
+            (i64::MAX, 1, 0, 3),
+            (0, i64::MAX, 0, 3),
+            (0, 1, i64::MAX, 3),
+            (i64::MIN, i64::MIN, i64::MIN, 3),
+            (i64::MAX, i64::MAX, i64::MAX, i32::MAX),
+            (1, i64::MAX, 2, i32::MAX),
+        ] {
+            assert!(
+                op(start, length, before, total).is_err(),
+                "{start} {length} {before} {total}"
+            );
+        }
+        for body in [
+            json!({}),
+            json!({ "range_start": "0", "insert_before": 1 }),
+            json!({ "range_start": 0.5, "insert_before": 1 }),
+            json!({ "range_start": 0, "insert_before": null }),
+            json!({ "range_start": 18446744073709551615u64, "insert_before": 1 }),
+        ] {
+            assert!(reorder_op(&body, 3).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn a_position_outside_the_playlist_removes_nothing() {
+        let contents = vec!["spotify:track:a".to_string(), "spotify:track:b".to_string()];
+        let entries = [
+            json!({ "uri": "spotify:track:a", "positions": [2, 99, 18446744073709551615u64, -1, 0.5, "0", null] }),
+            json!({ "uri": "spotify:track:b", "positions": "1" }),
+            json!({ "uri": 7 }),
+            json!({ "positions": [0] }),
+            json!(null),
+        ];
+        assert_eq!(removal_positions(&entries, &contents), vec![]);
+    }
+
+    #[test]
     fn a_playlist_deserializes_as_a_simplified_playlist() {
         let mut attributes = ListAttributes::new();
         attributes.set_name("Mix".into());
