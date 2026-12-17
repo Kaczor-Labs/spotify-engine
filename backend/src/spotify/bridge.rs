@@ -1,10 +1,11 @@
 //! Private stdio bridge. The shell owns its lifetime; no network listener or
 //! authentication tokens are exposed to other local applications.
-use super::api::{Query, SpotifyApiError};
+use super::api::{Query, SpotifyApiError, api_error};
 use super::session::{SessionConfig, Unavailable};
 use super::{SpotifyClient, device_login::PendingLogin, router};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use futures::future::BoxFuture;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -71,14 +72,16 @@ fn failure(id: u64, error: &anyhow::Error) -> Value {
 }
 
 /// The route path and query of a request: a path under the Web API, or a
-/// full Web API address such as a page's `next`.
+/// full Web API address such as a page's `next`. Any other path is the
+/// host's mistake, so it answers 400.
 fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String)>)> {
+    let invalid = || api_error(StatusCode::BAD_REQUEST, "Invalid Spotify request path");
     let url = if path.starts_with('/') {
         url::Url::parse(&format!("{WEB_API}{path}"))
     } else {
         url::Url::parse(path)
     }
-    .map_err(|_| anyhow!("Invalid Spotify request path"))?;
+    .map_err(|_| invalid())?;
     let route = url
         .path()
         .strip_prefix("/v1")
@@ -90,7 +93,7 @@ fn route_input(path: &str, query: &Value) -> Result<(String, Vec<(String, String
             && url.password().is_none()
             && url.port().is_none()
     }) else {
-        bail!("Invalid Spotify request path");
+        return Err(invalid());
     };
     let mut args: Vec<(String, String)> = url
         .query_pairs()
@@ -134,7 +137,8 @@ async fn token(client: Arc<SpotifyClient>) -> Result<Value> {
 }
 
 async fn web_request(client: Arc<SpotifyClient>, request: WebRequest) -> Result<Value> {
-    let method = http::Method::from_bytes(request.method.as_bytes())?;
+    let method = http::Method::from_bytes(request.method.as_bytes())
+        .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Invalid request method"))?;
     let (path, query) = route_input(&request.path, &request.query)?;
     let body = (!request.body.is_null()).then_some(&request.body);
     router::route(&client, &method, &path, Query::new(&query), body).await
@@ -533,6 +537,22 @@ mod tests {
             replies.last().unwrap(),
             &json!({"type":"response","id":9,"status":200,"data":null,"error":""})
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_the_bridge_cannot_route_gets_a_400() {
+        let replies = replies_to(&[
+            br#"{"id":1,"command":"request","method":"GET","path":"https://evil.test/v1/me"}"#,
+            br#"{"id":2,"command":"request","method":"GET","path":"me"}"#,
+            br#"{"id":3,"command":"request","method":"GE T","path":"/me"}"#,
+            br#"{"id":4,"command":"request"}"#,
+        ])
+        .await;
+        for (reply, id) in replies.iter().zip(1..) {
+            assert_eq!(reply["id"], id, "{reply}");
+            assert_eq!(reply["status"], 400, "{reply}");
+            assert_eq!(reply["data"], Value::Null, "{reply}");
+        }
     }
 
     #[test]
