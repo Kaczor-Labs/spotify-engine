@@ -244,6 +244,17 @@ mod tests {
         assert_eq!(ask().await.unwrap(), Answer::Approved("token".into()));
     }
 
+    // The paused clock jumps to the next timer, so nothing really waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_that_times_out_slows_the_next_ones_down() {
+        // It takes the connection and never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let client = crate::platform::http_client(Duration::from_secs(20), false).unwrap();
+        let answer = ask(&client, &url, "code").await;
+        assert_eq!(answer.unwrap(), Answer::SlowDown);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_sign_in_asks_until_the_approval_or_the_end_of_the_code() {
         let start = Instant::now();
