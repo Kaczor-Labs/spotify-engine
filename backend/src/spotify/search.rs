@@ -140,16 +140,25 @@ where
 
 /// A search: its term, offset and limit.
 type Key = (String, usize, usize);
-/// The answer and when it came; empty while the search still runs.
-type Slot = Arc<OnceCell<(Value, Instant)>>;
+/// The outcome and when it came; empty while the search still runs.
+type Slot = Arc<OnceCell<(anyhow::Result<Value>, Instant)>>;
+
+/// The error of a shared search for one of its callers.
+fn copy(error: &anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<SpotifyApiError>() {
+        Some(refusal) => refusal.clone().into(),
+        None => anyhow::anyhow!("{error:#}"),
+    }
+}
 
 /// Pathfinder answers of this session. Each search waits in its own slot, so
-/// calls for one search share an answer and a stuck one holds up no other.
+/// calls for one search share an outcome and a stuck one holds up no other.
 #[derive(Default)]
 pub struct Cache(Mutex<HashMap<Key, Slot>>);
 
 impl Cache {
-    /// The recent answer for `key`, or else the one `ask` gets.
+    /// The recent answer for `key`, or else the one `ask` gets. A failure goes
+    /// to every call that waits for it; a later call asks again.
     async fn answer<F>(&self, key: Key, ask: impl FnOnce() -> F) -> anyhow::Result<Value>
     where
         F: Future<Output = anyhow::Result<Value>>,
@@ -157,15 +166,18 @@ impl Cache {
         let slot = {
             let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
             slots.retain(|_, slot| match slot.get() {
-                Some((_, at)) => at.elapsed() < RESULT_TTL,
-                // A search that failed or was cancelled leaves an empty slot.
+                Some((outcome, at)) => outcome.is_ok() && at.elapsed() < RESULT_TTL,
+                // A cancelled search leaves an empty slot.
                 None => Arc::strong_count(slot) > 1,
             });
             slots.entry(key).or_default().clone()
         };
-        let asked = || async { anyhow::Ok((ask().await?, Instant::now())) };
-        let (answer, _) = slot.get_or_try_init(asked).await?;
-        Ok(answer.clone())
+        let asked = || async { (ask().await, Instant::now()) };
+        let (outcome, _) = slot.get_or_init(asked).await;
+        match outcome {
+            Ok(answer) => Ok(answer.clone()),
+            Err(error) => Err(copy(error)),
+        }
     }
 }
 
@@ -515,6 +527,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_calls_share_a_failure_and_survive_a_cancelled_one() {
+        use futures::FutureExt;
+        let cache = Cache::default();
+        let key = || ("a".to_string(), 0, 20);
+        let (send, answer) = tokio::sync::oneshot::channel::<()>();
+        let never = || std::future::pending::<anyhow::Result<Value>>();
+        let mut cancelled = Box::pin(cache.answer(key(), never));
+        assert!(cancelled.as_mut().now_or_never().is_none());
+        let mut asking = Box::pin(cache.answer(key(), || async {
+            answer.await?;
+            Err(refusal(StatusCode::TOO_MANY_REQUESTS).into())
+        }));
+        let unasked = || async { Err(anyhow::anyhow!("asked twice")) };
+        let mut waiting = Box::pin(cache.answer(key(), unasked));
+        assert!(asking.as_mut().now_or_never().is_none());
+        assert!(waiting.as_mut().now_or_never().is_none());
+
+        drop(cancelled);
+        assert!(asking.as_mut().now_or_never().is_none(), "it asks now");
+        send.send(()).unwrap();
+        for call in [asking.await, waiting.await] {
+            let error = call.unwrap_err();
+            let refusal = error.downcast_ref::<SpotifyApiError>();
+            let status = refusal.map(|refusal| refusal.status);
+            assert_eq!(status, Some(StatusCode::TOO_MANY_REQUESTS), "{error}");
+        }
+        let again = cache.answer(key(), || async { Ok(json!("a")) }).await;
+        assert_eq!(again.unwrap(), "a", "a later search asks again");
+    }
+
+    #[tokio::test]
     async fn a_failed_search_is_asked_again_and_leaves_nothing_behind() {
         let cache = Cache::default();
         let key = |term: &str| (term.to_string(), 0, 20);
@@ -525,7 +568,7 @@ mod tests {
         assert!(cache.answer(key("b"), failed).await.is_err());
         assert!(cache.answer(key("c"), failed).await.is_err());
         let slots = cache.0.lock().unwrap();
-        assert!(!slots.contains_key(&key("b")), "an empty slot is dropped");
+        assert!(!slots.contains_key(&key("b")), "a failed slot is dropped");
     }
 
     #[test]
