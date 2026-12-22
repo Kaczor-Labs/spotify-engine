@@ -6,6 +6,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+/// How long the server may send nothing. A renewal runs before a playback
+/// start, so a dead server must not hold up a build that still works. A slow
+/// download that moves on is left alone.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct Fetched {
     pub sha256: String,
@@ -24,6 +29,14 @@ fn clean_etag(value: Option<&http::HeaderValue>) -> Option<String> {
     .then(|| value.to_string())
 }
 
+/// The next answer of the server, unless it stays silent for [`SILENCE_LIMIT`].
+async fn unless_silent<T>(answer: impl Future<Output = reqwest::Result<T>>) -> Result<T> {
+    match tokio::time::timeout(SILENCE_LIMIT, answer).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => bail!("it sent nothing for {}s", SILENCE_LIMIT.as_secs()),
+    }
+}
+
 /// Downloads `url` into the new file `dest` and returns its SHA-256. `None`
 /// means the server still has one of `known_etags`. A body larger than
 /// `limit` is refused, announced or not.
@@ -39,8 +52,7 @@ pub async fn download(
     if !known_etags.is_empty() {
         request = request.header(http::header::IF_NONE_MATCH, known_etags.join(", "));
     }
-    let mut response = request
-        .send()
+    let mut response = unless_silent(request.send())
         .await
         .context("could not reach the Soloist build server")?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -74,8 +86,7 @@ pub async fn download(
         .with_context(|| format!("could not write {}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = unless_silent(response.chunk())
         .await
         .context("the Soloist download was interrupted")?
     {
@@ -112,6 +123,21 @@ pub mod tests {
         pub last_modified: &'static str,
         /// Send the body without `Content-Length`.
         pub unannounced: bool,
+    }
+
+    /// The address of a loopback server that takes connections, sends `head`
+    /// on each and then stays silent.
+    pub async fn silent_server(head: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(head.as_bytes()).await;
+                open.push(socket);
+            }
+        });
+        url
     }
 
     pub struct Server {

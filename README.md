@@ -46,7 +46,7 @@ engine mpris
 engine soloist ensure [--data-dir <dir>] [--check-only] [--launch] [--json]
 ```
 
-Run it before every Soloist start. It downloads the build for this system from `https://soloist-builds.spotifycdn.com/`, checks it, and keeps it until it needs renewal. A Soloist build stops working 90 days after its build date; `ensure` fetches the next one when 30 days or less are left, and does not touch the network before that.
+Run it before every Soloist start. It downloads the build for this system from `https://soloist-builds.spotifycdn.com/`, checks it, and keeps it until it needs renewal. A Soloist build stops working 90 days after its build date; `ensure` fetches the next one when 30 days or less are left, and does not touch the network before that. It gives up on a build server that sends nothing for 10 seconds; an installed build that has not expired stays in use.
 
 The data directory defaults to `~/Library/Application Support/spotify-engine` on macOS and `$XDG_DATA_HOME/spotify-engine` on Linux. It must be a real directory owned by you; `ensure` keeps it at mode `0700`.
 

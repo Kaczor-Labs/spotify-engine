@@ -492,7 +492,7 @@ pub fn platform_verify() -> Verify {
 #[cfg(test)]
 mod tests {
     use super::archive::tests::{Entry, tarball};
-    use super::fetch::tests::{Published, Server, server};
+    use super::fetch::tests::{Published, Server, server, silent_server};
     use super::*;
     use crate::private::test_dir;
     use std::os::unix::fs::PermissionsExt;
@@ -728,6 +728,43 @@ mod tests {
         assert_eq!(new.version, "2.0");
         assert_ne!(new.sha256, old);
         assert!(store.binary(&old).exists(), "the old build stays in place");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_build_server_does_not_hold_up_a_build_that_works() {
+        let root = test_dir("silent");
+        let store = Store::at(root.join("data"));
+        let server = server(publish("1.0", "\"v1\"")).await;
+        installer(&store, BUILT)
+            .ensure(&source(&server), false)
+            .await
+            .unwrap();
+
+        let half_sent = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf";
+        for head in ["", half_sent] {
+            let url = silent_server(head).await;
+            let silent = ReleaseSource {
+                base_url: &url,
+                artifact: "soloist_release_test.tar.gz",
+                https_only: false,
+            };
+            // A paused clock jumps to the next timer, so nothing really waits.
+            tokio::time::pause();
+            let asked = tokio::time::Instant::now();
+            let report = installer(&store, BUILT + 61 * DAY)
+                .ensure(&silent, true)
+                .await
+                .unwrap();
+            let waited = asked.elapsed();
+            tokio::time::resume();
+            assert_eq!(
+                (report.status, report.action, report.usable),
+                (Status::RenewalDue, Action::None, true)
+            );
+            assert!(report.detail.unwrap().contains("renewal failed"));
+            assert!(waited.as_secs() <= 30, "{head:?}: waited {waited:?}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
