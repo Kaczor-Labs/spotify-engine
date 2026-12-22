@@ -4,7 +4,7 @@ use super::api::{Query, SpotifyApiError, api_error};
 use super::session::{SessionConfig, Unavailable};
 use super::{SpotifyClient, device_login::PendingLogin, router};
 use anyhow::{Result, anyhow};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, FutureExt};
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    signal::unix::{SignalKind, signal},
     sync::mpsc,
     task::{AbortHandle, JoinSet},
 };
@@ -20,6 +21,8 @@ use tokio::{
 const MAX_LINE_BYTES: usize = 1_048_576;
 const MAX_JOBS: usize = 8;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
+/// How long a stop signal waits for a clean end.
+const STOP_WAIT: Duration = Duration::from_secs(2);
 const WEB_API: &str = "https://api.spotify.com/v1";
 
 /// One request line, by its `command` field.
@@ -217,13 +220,35 @@ pub struct Options {
 
 pub async fn serve(options: Options) -> Result<()> {
     let client = SpotifyClient::new(options.session, &options.search_hashes)?;
-    serve_io(
+    let stop = stop_signal()?.shared();
+    let served = serve_io(
         Arc::new(client),
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
         options.idle_timeout,
-    )
-    .await
+        stop.clone(),
+    );
+    tokio::select! {
+        served = served => served,
+        // A host that does not read its pipe must not keep the process alive.
+        () = async { stop.await; tokio::time::sleep(STOP_WAIT).await } => Ok(()),
+    }
+}
+
+/// Resolves on SIGTERM, SIGINT or SIGHUP. A signal that just killed the
+/// process during a connect would lose the login, which waits outside its
+/// place until Spotify has answered.
+fn stop_signal() -> Result<impl Future<Output = ()>> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    })
 }
 
 /// Reads newline-terminated requests holding at most [`MAX_LINE_BYTES`].
@@ -273,6 +298,7 @@ async fn serve_io<R, W>(
     input: R,
     mut output: W,
     idle_timeout: Duration,
+    stop: impl Future<Output = ()>,
 ) -> Result<()>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -293,8 +319,10 @@ where
     let mut in_flight = InFlight::default();
     let idle = |from: tokio::time::Instant| from + idle_timeout;
     let mut idle_at = idle(tokio::time::Instant::now());
+    tokio::pin!(stop);
     loop {
         let line = tokio::select! {
+            () = &mut stop => break,
             line = reader.next(&mut input) => line?,
             _ = in_flight.jobs.join_next(), if !in_flight.jobs.is_empty() => {
                 idle_at = idle(tokio::time::Instant::now());
@@ -362,6 +390,13 @@ mod tests {
     use super::*;
 
     fn bridge(idle_timeout: u64) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
+        stoppable_bridge(idle_timeout, std::future::pending())
+    }
+
+    fn stoppable_bridge(
+        idle_timeout: u64,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<Result<()>>) {
         let (host, engine) = tokio::io::duplex(4096);
         let (read, write) = tokio::io::split(engine);
         // No test here reaches a session, so this directory is never created.
@@ -375,8 +410,22 @@ mod tests {
             BufReader::new(read),
             write,
             Duration::from_secs(idle_timeout),
+            stop,
         ));
         (host, served)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_signal_ends_the_bridge_while_stdin_stays_open() {
+        let (signal, stop) = tokio::sync::oneshot::channel::<()>();
+        let (host, served) = stoppable_bridge(0, async move {
+            let _ = stop.await;
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!served.is_finished());
+        signal.send(()).unwrap();
+        exits_within(1, served).await;
+        drop(host);
     }
 
     async fn exits_within(seconds: u64, served: tokio::task::JoinHandle<Result<()>>) {

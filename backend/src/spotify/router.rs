@@ -158,6 +158,22 @@ pub async fn route(
         &url,
     ))
     .await
+    .map_err(|error| token_refusal(&session, error))
+}
+
+/// A 401 from Spotify is about the session's token, but to the host it means
+/// that there is no login. The session ends, and the host may try again.
+fn token_refusal(session: &SpotifySession, error: anyhow::Error) -> anyhow::Error {
+    match error.downcast_ref::<SpotifyApiError>() {
+        Some(refusal) if refusal.status == StatusCode::UNAUTHORIZED => {
+            session.token_refused();
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Spotify refused the session. Try again.",
+            )
+        }
+        _ => error,
+    }
 }
 
 async fn run(
@@ -301,6 +317,20 @@ mod tests {
         assert_eq!(
             status("route-unknown", "/browse/new-releases").await,
             StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_spotify_refuses_is_not_a_missing_login() {
+        let session = SpotifySession::unconnected();
+        let status = |status| {
+            let error = token_refusal(&session, api_error(status, "refused"));
+            error.downcast::<SpotifyApiError>().unwrap().status
+        };
+        assert_eq!(status(StatusCode::NOT_FOUND), StatusCode::NOT_FOUND);
+        assert_eq!(
+            status(StatusCode::UNAUTHORIZED),
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
