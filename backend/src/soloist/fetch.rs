@@ -6,6 +6,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+/// How long the server may send nothing. A renewal runs before a playback
+/// start, so a dead server must not hold up a build that still works. A slow
+/// download that moves on is left alone.
+const SILENCE_LIMIT: Duration = Duration::from_secs(10);
+
 #[derive(Debug)]
 pub struct Fetched {
     pub sha256: String,
@@ -24,23 +29,31 @@ fn clean_etag(value: Option<&http::HeaderValue>) -> Option<String> {
     .then(|| value.to_string())
 }
 
+/// The next answer of the server, unless it stays silent for [`SILENCE_LIMIT`].
+async fn unless_silent<T>(answer: impl Future<Output = reqwest::Result<T>>) -> Result<T> {
+    match tokio::time::timeout(SILENCE_LIMIT, answer).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => bail!("it sent nothing for {}s", SILENCE_LIMIT.as_secs()),
+    }
+}
+
 /// Downloads `url` into the new file `dest` and returns its SHA-256. `None`
 /// means the server still has one of `known_etags`. A body larger than
-/// `limit` is refused, announced or not.
+/// `limit` is refused, announced or not. It all may take `time_limit`.
 pub async fn download(
     url: &str,
     dest: &Path,
     limit: u64,
     known_etags: &[&str],
+    time_limit: Duration,
     https_only: bool,
 ) -> Result<Option<Fetched>> {
-    let client = crate::platform::http_client(Duration::from_secs(900), https_only)?;
+    let client = crate::platform::http_client(time_limit, https_only)?;
     let mut request = client.get(url);
     if !known_etags.is_empty() {
         request = request.header(http::header::IF_NONE_MATCH, known_etags.join(", "));
     }
-    let mut response = request
-        .send()
+    let mut response = unless_silent(request.send())
         .await
         .context("could not reach the Soloist build server")?;
     if response.status() == reqwest::StatusCode::NOT_MODIFIED {
@@ -74,8 +87,7 @@ pub async fn download(
         .with_context(|| format!("could not write {}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut size = 0u64;
-    while let Some(chunk) = response
-        .chunk()
+    while let Some(chunk) = unless_silent(response.chunk())
         .await
         .context("the Soloist download was interrupted")?
     {
@@ -104,6 +116,8 @@ pub mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    const TIME_LIMIT: Duration = Duration::from_secs(60);
+
     /// One canned file behind a loopback HTTP server.
     #[derive(Clone)]
     pub struct Published {
@@ -112,6 +126,55 @@ pub mod tests {
         pub last_modified: &'static str,
         /// Send the body without `Content-Length`.
         pub unannounced: bool,
+    }
+
+    /// The address of a loopback server that takes connections, sends `head`
+    /// on each and then stays silent.
+    pub async fn silent_server(head: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.write_all(head.as_bytes()).await;
+                open.push(socket);
+            }
+        });
+        url
+    }
+
+    /// Runs `ask` against a loopback server that sends `head` and then one
+    /// byte of the body every `gap`, on a paused clock. Gives the result and
+    /// the time it took. An idle paused clock jumps, also while a byte is on
+    /// its way, so this never idles and moves it once the byte is in `file`.
+    pub async fn dripped<T>(
+        head: &'static str,
+        gap: Duration,
+        file: &Path,
+        ask: impl AsyncFnOnce(String) -> T,
+    ) -> (T, Duration) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let started = tokio::time::Instant::now();
+        let drip = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(head.as_bytes()).await.unwrap();
+            for size in 1.. {
+                let _ = socket.write_all(b"x").await;
+                while std::fs::metadata(file).map_or(0, |file| file.len()) < size {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(gap).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            result = ask(url) => (result, started.elapsed()),
+            () = drip => unreachable!("the server drips on"),
+            () = async { loop { tokio::task::yield_now().await } } => {
+                unreachable!("it never idles")
+            }
+        }
     }
 
     pub struct Server {
@@ -182,7 +245,7 @@ pub mod tests {
     async fn a_download_is_hashed_and_keeps_the_server_dates() {
         let root = test_dir("fetch");
         let server = server(published(b"abc".to_vec())).await;
-        let fetched = download(&server.url, &root.join("a"), 10, &[], false)
+        let fetched = download(&server.url, &root.join("a"), 10, &[], TIME_LIMIT, false)
             .await
             .unwrap()
             .unwrap();
@@ -199,6 +262,7 @@ pub mod tests {
             &root.join("b"),
             10,
             &["\"v0\"", "\"v1\""],
+            TIME_LIMIT,
             false,
         )
         .await
@@ -208,23 +272,49 @@ pub mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_download_that_moves_on_is_left_alone() {
+        let root = test_dir("fetch-slow");
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
+        let file = root.join("a");
+        let ask = async |url: String| download(&url, &file, 10, &[], TIME_LIMIT, false).await;
+        let (fetched, took) = dripped(head, Duration::from_secs(6), &file, ask).await;
+        assert!(fetched.unwrap().is_some());
+        assert!(took > SILENCE_LIMIT, "longer than one silence: {took:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn an_archive_over_the_limit_is_refused_announced_or_not() {
         let root = test_dir("fetch-limit");
         let mut file = published(vec![7u8; 2000]);
         let announced = server(file.clone()).await;
         assert!(
-            download(&announced.url, &root.join("a"), 1000, &[], false)
-                .await
-                .is_err()
+            download(
+                &announced.url,
+                &root.join("a"),
+                1000,
+                &[],
+                TIME_LIMIT,
+                false
+            )
+            .await
+            .is_err()
         );
         assert!(!root.join("a").exists(), "refused before a byte is written");
 
         file.unannounced = true;
         let unannounced = server(file).await;
-        let error = download(&unannounced.url, &root.join("b"), 1000, &[], false)
-            .await
-            .unwrap_err();
+        let error = download(
+            &unannounced.url,
+            &root.join("b"),
+            1000,
+            &[],
+            TIME_LIMIT,
+            false,
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("larger than 1000"), "{error}");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -233,7 +323,7 @@ pub mod tests {
     async fn a_release_over_plain_http_is_refused_before_any_request() {
         let root = test_dir("fetch-https");
         let server = server(published(b"abc".to_vec())).await;
-        let refused = download(&server.url, &root.join("a"), 10, &[], true).await;
+        let refused = download(&server.url, &root.join("a"), 10, &[], TIME_LIMIT, true).await;
         assert!(refused.is_err(), "{refused:?}");
         assert!(server.requests.lock().unwrap().is_empty());
         assert!(!root.join("a").exists());

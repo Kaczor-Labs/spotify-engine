@@ -46,7 +46,7 @@ engine mpris
 engine soloist ensure [--data-dir <dir>] [--check-only] [--launch] [--json]
 ```
 
-Run it before every Soloist start. It downloads the build for this system from `https://soloist-builds.spotifycdn.com/`, checks it, and keeps it until it needs renewal. A Soloist build stops working 90 days after its build date; `ensure` fetches the next one when 30 days or less are left, and does not touch the network before that.
+Run it before every Soloist start. It downloads the build for this system from `https://soloist-builds.spotifycdn.com/`, checks it, and keeps it until it needs renewal. A Soloist build stops working 90 days after its build date; `ensure` fetches the next one when 30 days or less are left, and does not touch the network before that. It gives up on a build server that sends nothing for 10 seconds, and on any download after 60 seconds while an installed build works, or after 15 minutes otherwise. An installed build that has not expired stays in use.
 
 The data directory defaults to `~/Library/Application Support/spotify-engine` on macOS and `$XDG_DATA_HOME/spotify-engine` on Linux. It must be a real directory owned by you; `ensure` keeps it at mode `0700`.
 
@@ -115,6 +115,8 @@ To start a playlist at a track on the Soloist device, name the device and the po
 ```json
 {"id":2,"command":"request","method":"PUT","path":"/me/player/play","query":{"device_id":"<soloist device id>"},"body":{"context_uri":"spotify:playlist:<id>","offset":{"position":12}}}
 ```
+
+A play request with a `position_ms` answers `501` and plays nothing, because the engine cannot start inside a track. Start playback, then send `PUT /me/player/seek` with `position_ms` in the query. Only a `position_ms` of `0` next to a `context_uri` or `uris` is accepted.
 
 A request that names a `device_id` goes straight to that device. Requests without one first connect to Spotify's device list to find the active device.
 

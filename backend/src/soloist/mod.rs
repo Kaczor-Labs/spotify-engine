@@ -8,6 +8,7 @@ mod verify;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 pub use store::Store;
 use store::{BuildMeta, CURRENT, PREVIOUS, StoreLock};
 use trial::{Trial, Verdict};
@@ -18,6 +19,12 @@ const DAY: u64 = 86_400;
 const BUILD_LIFETIME_SECS: u64 = 90 * DAY;
 /// A newer build is fetched once 30 days or less are left, so after 60 days.
 const RENEW_WINDOW_SECS: u64 = 30 * DAY;
+/// How long a download may take in all.
+const INSTALL_LIMIT: Duration = Duration::from_secs(900);
+/// The same while a build that works waits to play. The largest archive, 14.5
+/// MB, needs about 2 Mbit/s for it. A slower line keeps the build until it
+/// expires, and then has [`INSTALL_LIMIT`].
+const RENEWAL_LIMIT: Duration = Duration::from_secs(60);
 
 pub type Verify = fn(&Path) -> Result<()>;
 
@@ -294,11 +301,14 @@ impl Installer<'_> {
         let mut known = trial.bad_etags();
         known.extend(current.and_then(|local| local.meta.etag.as_deref()));
         let url = format!("{}/{}", source.base_url, source.artifact);
+        let works = current.is_some_and(|local| !self.expired(local) && !trial.is_bad(&local.id));
+        let time_limit = if works { RENEWAL_LIMIT } else { INSTALL_LIMIT };
         let Some(fetched) = fetch::download(
             &url,
             &packed,
             archive::MAX_ARCHIVE_BYTES,
             &known,
+            time_limit,
             source.https_only,
         )
         .await?
@@ -492,7 +502,7 @@ pub fn platform_verify() -> Verify {
 #[cfg(test)]
 mod tests {
     use super::archive::tests::{Entry, tarball};
-    use super::fetch::tests::{Published, Server, server};
+    use super::fetch::tests::{Published, Server, dripped, server, silent_server};
     use super::*;
     use crate::private::test_dir;
     use std::os::unix::fs::PermissionsExt;
@@ -728,6 +738,77 @@ mod tests {
         assert_eq!(new.version, "2.0");
         assert_ne!(new.sha256, old);
         assert!(store.binary(&old).exists(), "the old build stays in place");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_silent_build_server_does_not_hold_up_a_build_that_works() {
+        let root = test_dir("silent");
+        let store = Store::at(root.join("data"));
+        let server = server(publish("1.0", "\"v1\"")).await;
+        installer(&store, BUILT)
+            .ensure(&source(&server), false)
+            .await
+            .unwrap();
+
+        let half_sent = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhalf";
+        for head in ["", half_sent] {
+            let url = silent_server(head).await;
+            let silent = ReleaseSource {
+                base_url: &url,
+                artifact: "soloist_release_test.tar.gz",
+                https_only: false,
+            };
+            // A paused clock jumps to the next timer, so nothing really waits.
+            tokio::time::pause();
+            let asked = tokio::time::Instant::now();
+            let report = installer(&store, BUILT + 61 * DAY)
+                .ensure(&silent, true)
+                .await
+                .unwrap();
+            let waited = asked.elapsed();
+            tokio::time::resume();
+            assert_eq!(
+                (report.status, report.action, report.usable),
+                (Status::RenewalDue, Action::None, true)
+            );
+            assert!(report.detail.unwrap().contains("renewal failed"));
+            assert!(waited.as_secs() <= 30, "{head:?}: waited {waited:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_slow_drip_holds_up_a_build_that_works_for_a_minute_at_most() {
+        let root = test_dir("drip");
+        let server = server(publish("1.0", "\"v1\"")).await;
+        let works = Store::at(root.join("works"));
+        installer(&works, BUILT)
+            .ensure(&source(&server), false)
+            .await
+            .unwrap();
+        let empty = Store::at(root.join("empty"));
+
+        let endless = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n";
+        let gap = Duration::from_secs(9);
+        tokio::time::pause();
+        for (store, usable, limit) in [(&works, true, 60), (&empty, false, 900)] {
+            let archive = store.staging().join("archive.tar.gz");
+            let ask = async |url: String| {
+                let slow = ReleaseSource {
+                    base_url: &url,
+                    artifact: "soloist_release_test.tar.gz",
+                    https_only: false,
+                };
+                let now = BUILT + 61 * DAY;
+                installer(store, now).ensure(&slow, true).await.unwrap()
+            };
+            let (report, took) = dripped(endless, gap, &archive, ask).await;
+            assert_eq!((report.action, report.usable), (Action::None, usable));
+            assert!(report.detail.unwrap().contains("renewal failed"));
+            let took = took.as_secs();
+            assert!((limit..=limit + 9).contains(&took), "{limit}: took {took}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

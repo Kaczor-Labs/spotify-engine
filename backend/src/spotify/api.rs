@@ -5,7 +5,7 @@ use reqwest::StatusCode;
 const WEB_API: &str = "https://api.spotify.com/v1";
 
 /// A refusal with the status and text the host shows.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SpotifyApiError {
     pub status: StatusCode,
     pub body: String,
