@@ -22,7 +22,7 @@ use protobuf::{EnumOrUnknown, MessageField};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const CONNECTION_ID_TIMEOUT: Duration = Duration::from_secs(10);
 /// librespot's own HTTP client waits forever on a dead connection.
@@ -37,8 +37,9 @@ const QUEUE_LENGTH: usize = 20;
 struct Seen {
     cluster: Cluster,
     at: SystemTime,
-    /// This session sent a pause since, so the player may no longer play.
-    pause_sent: bool,
+    /// When this session last sent a pause that the cluster may not show, so
+    /// the player may no longer play.
+    pause_sent: Option<Instant>,
 }
 
 impl Seen {
@@ -46,8 +47,13 @@ impl Seen {
         Self {
             cluster,
             at: SystemTime::now(),
-            pause_sent: false,
+            pause_sent: None,
         }
+    }
+
+    /// The last pause, unless it is `known`, the last one at an earlier time.
+    fn newer_pause(&self, known: Option<Instant>) -> Option<Instant> {
+        self.pause_sent.filter(|sent| Some(*sent) != known)
     }
 
     /// A time in the future means the clock was moved, so the age is unknown.
@@ -131,12 +137,19 @@ impl Observer {
         if let Some(cluster) = self.recent() {
             return Ok(cluster);
         }
-        let before = self.seen().at;
+        let (before, known) = {
+            let seen = self.seen();
+            (seen.at, seen.pause_sent)
+        };
         let cluster = read().await?;
         let mut seen = self.seen();
         // A push that came during the read is newer than its answer.
         if seen.at == before {
-            *seen = Seen::now(cluster);
+            // Its answer may be older than a pause sent during the read.
+            *seen = Seen {
+                pause_sent: seen.newer_pause(known),
+                ..Seen::now(cluster)
+            };
         }
         Ok(seen.cluster.clone())
     }
@@ -145,7 +158,19 @@ impl Observer {
     /// with no pause sent since can say so.
     fn plays_already(&self, device_id: &str) -> bool {
         let seen = self.seen();
-        seen.is_recent() && !seen.pause_sent && is_playing_on(&seen.cluster, device_id)
+        seen.is_recent() && seen.pause_sent.is_none() && is_playing_on(&seen.cluster, device_id)
+    }
+
+    /// Runs `start`, a command that starts playback. Once Spotify takes it, a
+    /// pause sent before it no longer counts; one sent meanwhile still does.
+    async fn starting<T, E>(&self, start: impl Future<Output = Result<T, E>>) -> Result<T, E> {
+        let known = self.seen().pause_sent;
+        let started = start.await;
+        if started.is_ok() {
+            let mut seen = self.seen();
+            seen.pause_sent = seen.newer_pause(known);
+        }
+        started
     }
 
     /// A device that just got a transfer or a targeted command is active, before
@@ -618,14 +643,18 @@ pub async fn play(
             json!({ "endpoint": "resume" })
         }
     };
-    send_command(session, &target, command).await
+    let start = send_command(session, &target, command);
+    match &target.observer {
+        Some(observer) => observer.starting(start).await,
+        None => start.await,
+    }
 }
 
 pub async fn pause(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
     let target = resolve_target(session, query).await?;
     let pause_sent = || {
         if let Some(observer) = &target.observer {
-            observer.seen().pause_sent = true;
+            observer.seen().pause_sent = Some(Instant::now());
         }
     };
     // Before, for a play that comes while the pause is on its way, and after,
@@ -768,11 +797,14 @@ pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow:
             ..Default::default()
         },
     };
-    session
-        .api()
-        .transfer(&from, to, &request)
-        .await
-        .map_err(command_error)?;
+    let api = session.api();
+    let moved = api.transfer(&from, to, &request);
+    let moved = if play {
+        observer.starting(moved).await
+    } else {
+        moved.await
+    };
+    moved.map_err(command_error)?;
     observer.assume_active(to, Some(play));
     Ok(Value::Null)
 }
@@ -1275,6 +1307,47 @@ mod tests {
 
         *observer.seen() = Seen::now(playing_on("phone"));
         assert!(play(&session, query, None).await.is_ok(), "a newer report");
+    }
+
+    #[tokio::test]
+    async fn a_pause_sent_while_the_cluster_is_read_again_is_not_forgotten() {
+        let query = pairs(&[("device_id", "phone")]);
+        let query = Query::new(&query);
+        let session = SpotifySession::unconnected();
+        let observer = Arc::new(observer_seen(playing_on("phone"), CLUSTER_MAX_AGE));
+        session.observe_with(observer.clone());
+        let read = || async {
+            assert!(pause(&session, query).await.is_err());
+            Ok(playing_on("phone"))
+        };
+        observer.cluster_or(read).await.unwrap();
+        assert!(play(&session, query, None).await.is_err(), "it is sent");
+
+        observer.seen().at = SystemTime::now() - CLUSTER_MAX_AGE;
+        let later = || async { Ok(playing_on("phone")) };
+        observer.cluster_or(later).await.unwrap();
+        assert!(play(&session, query, None).await.is_ok(), "a later read");
+    }
+
+    #[tokio::test]
+    async fn a_start_that_spotify_took_outdates_only_the_pauses_before_it() {
+        let observer = Observer::new(playing_on("phone"));
+        let pause = || observer.seen().pause_sent = Some(Instant::now());
+        pause();
+        let failed = observer.starting(async { Err::<(), _>("offline") });
+        assert!(failed.await.is_err());
+        assert!(!observer.plays_already("phone"), "nothing was started");
+        let paused_meanwhile = observer.starting(async {
+            pause();
+            Ok::<_, ()>(())
+        });
+        paused_meanwhile.await.unwrap();
+        assert!(!observer.plays_already("phone"), "the pause may be later");
+        observer.starting(async { Ok::<_, ()>(()) }).await.unwrap();
+        assert!(
+            observer.plays_already("phone"),
+            "a repeat has nothing to do"
+        );
     }
 
     #[tokio::test(start_paused = true)]
