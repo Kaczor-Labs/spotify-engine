@@ -60,6 +60,7 @@ pub struct SpotifySession {
     device_name: String,
     observer: tokio::sync::OnceCell<Arc<Observer>>,
     caches: Caches,
+    connected: Instant,
 }
 
 impl SpotifySession {
@@ -87,6 +88,7 @@ impl SpotifySession {
             device_name: DEFAULT_DEVICE_NAME.into(),
             observer: tokio::sync::OnceCell::new(),
             caches: Caches::default(),
+            connected: Instant::now(),
         }
     }
 
@@ -122,6 +124,15 @@ impl SpotifySession {
 
     pub fn country(&self) -> String {
         self.session.country()
+    }
+
+    /// Spotify refused this session's token. The next request connects again,
+    /// which gets a new token or finds that the login itself is refused. A
+    /// token refused right after a connect stays, so it cannot loop.
+    pub fn token_refused(&self) {
+        if self.connected.elapsed() >= RETRY_AFTER_FAILURE {
+            self.session.shutdown();
+        }
     }
 }
 
@@ -167,9 +178,14 @@ async fn log_in(
     credentials: Credentials,
     fresh_login: bool,
 ) -> Result<Option<Connected>> {
-    tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
         .await
-        .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))??;
+        .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))?;
+    if let Err(error) = connected {
+        let refused = refused_login(&error).ok_or(error)?;
+        warn!("Spotify refused the login");
+        return Ok(Some(refused));
+    }
     if fresh_login {
         // An unverified new login must never be promoted by a dropped connect.
         held.disarm();
@@ -179,18 +195,40 @@ async fn log_in(
     while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let account_type = session.get_user_attribute("type");
-    if let Some(refused) = account_check(account_type.as_deref())? {
+    decide(store, held, session.get_user_attribute("type").as_deref())
+}
+
+/// Keeps the login that Spotify took, unless the account is not Premium. A
+/// late account type fails the connect, but the login stays for the next one.
+fn decide(
+    store: &CredentialStore,
+    held: &mut OnDrop<impl FnOnce()>,
+    account_type: Option<&str>,
+) -> Result<Option<Connected>> {
+    let checked = account_check(account_type);
+    held.disarm();
+    if matches!(checked, Ok(Some(_))) {
         warn!(
             "Spotify session refused: the account is not Premium ({})",
-            account_type.as_deref().unwrap_or("unknown")
+            account_type.unwrap_or("unknown")
         );
-        held.disarm();
-        return Ok(Some(refused));
+    } else {
+        store.keep()?;
     }
-    store.keep()?;
-    held.disarm();
-    Ok(None)
+    checked
+}
+
+/// What a connect error says about the login itself; `None` when the failure
+/// may pass. librespot does not export its error type, only the kind and text.
+fn refused_login(error: &librespot_core::Error) -> Option<Connected> {
+    if error.kind != librespot_core::error::ErrorKind::PermissionDenied {
+        return None;
+    }
+    match error.error.to_string().as_str() {
+        "Login failed with reason: Bad credentials" => Some(Connected::LoginRefused),
+        "Login failed with reason: Premium account required" => Some(Connected::NotPremium),
+        _ => None,
+    }
 }
 
 /// Ends a session for good. The dealer's reconnect loop holds the session, so
@@ -252,7 +290,8 @@ impl From<Unavailable> for SpotifyApiError {
 #[derive(Default)]
 struct Slot {
     current: Option<Arc<SpotifySession>>,
-    last_failure: Option<Instant>,
+    /// When the last connect failed, and what to answer until the next one.
+    last_failure: Option<(Instant, Unavailable)>,
     not_premium: bool,
 }
 
@@ -269,6 +308,8 @@ impl Slot {
 enum Connected {
     Session(Arc<SpotifySession>),
     NoLogin,
+    /// Spotify no longer takes the stored login.
+    LoginRefused,
     NotPremium,
 }
 
@@ -359,8 +400,8 @@ impl Sessions {
         if slot.not_premium {
             return Err(Unavailable::NotPremium);
         }
-        if !may_connect(slot.last_failure, Instant::now()) {
-            return Err(Unavailable::Offline);
+        if let Some(reason) = still_failed(slot.last_failure, Instant::now()) {
+            return Err(reason);
         }
         let connected = self.connect(None).await;
         self.drop_refused_login(install(&mut slot, connected))
@@ -418,6 +459,7 @@ impl Sessions {
             device_name: self.device_name.clone(),
             observer: tokio::sync::OnceCell::new(),
             caches: Caches::default(),
+            connected: Instant::now(),
         })))
     }
 }
@@ -433,20 +475,29 @@ fn install(
             Ok(session)
         }
         Ok(Connected::NoLogin) => Err(Unavailable::NoLogin),
+        // The file stays: it costs one connect per retry, and a wrong refusal
+        // must not sign the user out for good.
+        Ok(Connected::LoginRefused) => {
+            slot.last_failure = Some((Instant::now(), Unavailable::NoLogin));
+            Err(Unavailable::NoLogin)
+        }
         Ok(Connected::NotPremium) => {
             slot.not_premium = true;
             Err(Unavailable::NotPremium)
         }
         Err(e) => {
             warn!("Spotify session failed to connect: {e:#}");
-            slot.last_failure = Some(Instant::now());
+            slot.last_failure = Some((Instant::now(), Unavailable::Offline));
             Err(Unavailable::Offline)
         }
     }
 }
 
-fn may_connect(last_failure: Option<Instant>, now: Instant) -> bool {
-    last_failure.is_none_or(|at| now.duration_since(at) >= RETRY_AFTER_FAILURE)
+/// The answer of the last failed connect until the next one is due.
+fn still_failed(last_failure: Option<(Instant, Unavailable)>, now: Instant) -> Option<Unavailable> {
+    last_failure
+        .filter(|(at, _)| now.duration_since(*at) < RETRY_AFTER_FAILURE)
+        .map(|(_, reason)| reason)
 }
 
 /// `Ok(None)` lets a Premium account through. No account type within
@@ -469,9 +520,70 @@ mod tests {
     #[test]
     fn a_recent_failure_blocks_a_new_connect() {
         let now = Instant::now();
-        assert!(may_connect(None, now));
-        assert!(!may_connect(Some(now), now + Duration::from_secs(5)));
-        assert!(may_connect(Some(now), now + RETRY_AFTER_FAILURE));
+        let offline = Some((now, Unavailable::Offline));
+        assert_eq!(still_failed(None, now), None);
+        assert_eq!(
+            still_failed(offline, now + Duration::from_secs(5)),
+            Some(Unavailable::Offline)
+        );
+        assert_eq!(still_failed(offline, now + RETRY_AFTER_FAILURE), None);
+    }
+
+    #[test]
+    fn a_login_spotify_refuses_reads_as_no_login_not_as_offline() {
+        use librespot_core::Error;
+        let connected = |error: Error| {
+            let mut slot = Slot::default();
+            let outcome = refused_login(&error).ok_or(error).map_err(Into::into);
+            let reason = install(&mut slot, outcome).err();
+            let later = still_failed(slot.last_failure, Instant::now());
+            (reason, later)
+        };
+        let refused = |why| Error::permission_denied(format!("Login failed with reason: {why}"));
+        let no_login = Some(Unavailable::NoLogin);
+        assert_eq!(connected(refused("Bad credentials")), (no_login, no_login));
+        assert_eq!(
+            connected(refused("Premium account required")).0,
+            Some(Unavailable::NotPremium)
+        );
+        let offline = Some(Unavailable::Offline);
+        for passing in [
+            refused("Try another access point"),
+            Error::unavailable("Login failed with reason: Bad credentials"),
+        ] {
+            assert_eq!(connected(passing), (offline, offline));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_ends_the_session_unless_it_is_new() {
+        let mut session = SpotifySession::unconnected();
+        session.token_refused();
+        assert!(!session.session.is_invalid(), "a new session cannot loop");
+        session.connected = Instant::now().checked_sub(RETRY_AFTER_FAILURE).unwrap();
+        session.token_refused();
+        assert!(session.session.is_invalid(), "the next request reconnects");
+    }
+
+    #[test]
+    fn a_new_login_stays_when_its_account_type_is_late() {
+        let root = crate::private::test_dir("fresh-login");
+        let store = CredentialStore::new(root.clone());
+        let cached = |dir: &std::path::Path| Cache::new(Some(dir), None, None, None).unwrap();
+        let login = Credentials::with_password("user", "secret");
+        for (account_type, kept) in [(None, Some(login.clone())), (Some("free"), None)] {
+            store.clear();
+            store.prepare().unwrap();
+            let mut held = store.hold().unwrap();
+            cached(&store.pending).save_credentials(&login);
+            // What `log_in` does once Spotify took a new login.
+            held.disarm();
+            let decided = decide(&store, &mut held, account_type);
+            assert_eq!(decided.is_err(), account_type.is_none());
+            drop(held);
+            assert_eq!(cached(&store.dir).credentials(), kept, "{account_type:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

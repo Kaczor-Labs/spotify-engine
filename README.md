@@ -92,7 +92,7 @@ It runs `soloist setup-api-key` and hands it your stdin, so the key never appear
 engine session [--idle-timeout <secs>] [--hashes-file <path>] [--device-name <name>] [--state-dir <dir>]
 ```
 
-The host starts it on demand and talks newline-delimited JSON on stdin and stdout. It exits `0` when stdin closes, and also after `--idle-timeout` seconds without a request (default `300`; `0` waits for stdin only).
+The host starts it on demand and talks newline-delimited JSON on stdin and stdout. It exits `0` when stdin closes, on `SIGTERM`, `SIGINT` or `SIGHUP`, and also after `--idle-timeout` seconds without a request (default `300`; `0` waits for stdin only).
 
 ```json
 {"id":1,"command":"status"}
@@ -108,7 +108,7 @@ The host starts it on demand and talks newline-delimited JSON on stdin and stdou
 | `cancel_request` | Aborts the request named by `request_id`, which then gets no response. |
 | `token` | Returns a short-lived access token for this login. |
 
-A response carries the HTTP-like `status`: `400` for a line or a request the engine cannot read, `401` without a login, `403` when the account is not Premium, `503` when Spotify cannot be reached.
+A response carries the HTTP-like `status`: `400` for a line or a request the engine cannot read, `401` without a login that Spotify takes, `403` when the account is not Premium, `503` when Spotify cannot be reached.
 
 To start a playlist at a track on the Soloist device, name the device and the position:
 
