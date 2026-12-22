@@ -504,7 +504,7 @@ mod tests {
     use super::archive::tests::{Entry, tarball};
     use super::fetch::tests::{Published, Server, dripped, server, silent_server};
     use super::*;
-    use crate::private::test_dir;
+    use crate::private::{STARTS_PROGRAMS, test_dir};
     use std::os::unix::fs::PermissionsExt;
 
     const BUILT: u64 = 1_796_342_530;
@@ -599,6 +599,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_build_time_at_the_edge_still_gives_a_report() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("edge");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
@@ -643,6 +644,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_installs_then_stays_offline_until_renewal_is_due() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("ensure");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
@@ -704,6 +706,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_due_build_is_renewed_and_the_old_one_becomes_previous() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("renew");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
@@ -853,6 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_tampered_or_expired_build_is_not_usable() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("tamper");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
@@ -879,6 +883,7 @@ mod tests {
 
     #[tokio::test]
     async fn two_early_crashes_roll_back_to_the_previous_build() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("rollback");
         let store = Store::at(root.join("data"));
         let server = server(publish("1.0", "\"v1\"")).await;
@@ -945,6 +950,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_api_key_reaches_soloist_on_stdin_and_never_in_its_arguments() {
+        let _alone = STARTS_PROGRAMS.lock().await;
         let root = test_dir("setup-key");
         let store = Store::at(root.join("data"));
         let soloist = installer(&store, BUILT);
