@@ -7,6 +7,7 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 - Give up on a Soloist build server that sends nothing for 10 seconds, so it no longer holds up a build that still works.
 - Refuse a play request with a `position_ms` instead of ignoring the position and answering `200`.
 - Send a play that follows a pause, instead of skipping it while the last push still says that the player runs.
+- Keep the pairing going through a network drop or a failing Spotify server while its code is valid.
 - Answer `401`, not `503`, when Spotify no longer takes the stored login, so the host can offer a new one.
 - Answer `503`, not `401`, when Spotify refuses the token of a running session, and connect again for the next request.
 - Keep the login when `SIGTERM`, `SIGINT` or `SIGHUP` stops the session during a connect, and keep a new login whose account type is late.
