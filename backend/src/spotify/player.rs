@@ -37,6 +37,8 @@ const QUEUE_LENGTH: usize = 20;
 struct Seen {
     cluster: Cluster,
     at: SystemTime,
+    /// This session sent a pause since, so the player may no longer play.
+    pause_sent: bool,
 }
 
 impl Seen {
@@ -44,6 +46,7 @@ impl Seen {
         Self {
             cluster,
             at: SystemTime::now(),
+            pause_sent: false,
         }
     }
 
@@ -136,6 +139,13 @@ impl Observer {
             *seen = Seen::now(cluster);
         }
         Ok(seen.cluster.clone())
+    }
+
+    /// Whether a play on the device has nothing to do. Only a recent cluster
+    /// with no pause sent since can say so.
+    fn plays_already(&self, device_id: &str) -> bool {
+        let seen = self.seen();
+        seen.is_recent() && !seen.pause_sent && is_playing_on(&seen.cluster, device_id)
     }
 
     /// A device that just got a transfer or a targeted command is active, before
@@ -601,15 +611,29 @@ pub async fn play(
     let command = match play {
         Some(play) => play,
         None => {
-            // Only a recent cluster can say that there is nothing to resume.
-            let cluster = target.observer.as_ref().and_then(|o| o.recent());
-            if cluster.is_some_and(|cluster| is_playing_on(&cluster, &target.id)) {
+            let observer = target.observer.as_ref();
+            if observer.is_some_and(|observer| observer.plays_already(&target.id)) {
                 return Ok(Value::Null);
             }
             json!({ "endpoint": "resume" })
         }
     };
     send_command(session, &target, command).await
+}
+
+pub async fn pause(session: &SpotifySession, query: Query<'_>) -> anyhow::Result<Value> {
+    let target = resolve_target(session, query).await?;
+    let pause_sent = || {
+        if let Some(observer) = &target.observer {
+            observer.seen().pause_sent = true;
+        }
+    };
+    // Before, for a play that comes while the pause is on its way, and after,
+    // for a cluster that arrived meanwhile. A failed pause may have landed.
+    pause_sent();
+    let answer = send_command(session, &target, json!({ "endpoint": "pause" })).await;
+    pause_sent();
+    answer
 }
 
 pub async fn simple(
@@ -1232,6 +1256,25 @@ mod tests {
         assert_eq!(playing.unwrap(), Value::Null, "it plays already");
         // The unconnected session cannot send, so an error says it was tried.
         assert!(resume(CLUSTER_MAX_AGE).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_play_after_a_pause_is_sent_until_spotify_reports_the_player_again() {
+        let query = pairs(&[("device_id", "phone")]);
+        let query = Query::new(&query);
+        let session = SpotifySession::unconnected();
+        let observer = Arc::new(Observer::new(playing_on("phone")));
+        session.observe_with(observer.clone());
+        assert!(play(&session, query, None).await.is_ok(), "it plays");
+
+        // The unconnected session cannot send. A pause without an answer may
+        // still have reached the player, and the error of the play after it
+        // says that the play was tried.
+        assert!(pause(&session, query).await.is_err());
+        assert!(play(&session, query, None).await.is_err());
+
+        *observer.seen() = Seen::now(playing_on("phone"));
+        assert!(play(&session, query, None).await.is_ok(), "a newer report");
     }
 
     #[tokio::test(start_paused = true)]

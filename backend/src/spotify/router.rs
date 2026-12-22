@@ -227,7 +227,7 @@ async fn run(
         Route::Devices => player::devices(session).await,
         Route::Queue => player::queue(session).await,
         Route::Play => player::play(session, query, body).await,
-        Route::Pause => player::simple(session, query, "pause").await,
+        Route::Pause => player::pause(session, query).await,
         Route::Next => player::simple(session, query, "skip_next").await,
         Route::Previous => player::simple(session, query, "skip_prev").await,
         Route::Seek => player::seek(session, query).await,
