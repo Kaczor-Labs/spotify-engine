@@ -25,8 +25,6 @@ pub struct PageResponse {
     pub items: Vec<CollectionItem>,
     #[prost(string, tag = "2")]
     pub next_page_token: String,
-    #[prost(string, tag = "3")]
-    pub sync_token: String,
 }
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct WriteRequest {
