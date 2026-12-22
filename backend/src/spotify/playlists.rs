@@ -325,11 +325,9 @@ fn remove_op(index: i32, uri: &str) -> Op {
     op
 }
 
-fn rename_op(name: Option<&str>, description: Option<&str>) -> Op {
+fn rename_op(name: &str, description: Option<&str>) -> Op {
     let mut values = ListAttributes::new();
-    if let Some(name) = name {
-        values.set_name(name.to_string());
-    }
+    values.set_name(name.to_string());
     if let Some(description) = description {
         values.set_description(description.to_string());
     }
@@ -560,7 +558,7 @@ pub async fn create(session: &SpotifySession, body: Option<&Value>) -> anyhow::R
     let changes = list_changes(
         session,
         NEW_PLAYLIST_REVISION,
-        vec![rename_op(Some(name), description)],
+        vec![rename_op(name, description)],
     );
     let revision = edit(session, &id, &changes).await?;
     add_to_rootlist(session, &json::uri("playlist", &id), Some(public)).await?;
@@ -967,7 +965,7 @@ mod tests {
 
     #[test]
     fn a_rename_sets_only_the_given_attributes() {
-        let op = rename_op(Some("Road Trip"), None);
+        let op = rename_op("Road Trip", None);
         assert_eq!(op.kind(), Kind::UPDATE_LIST_ATTRIBUTES);
         let values = &op.update_list_attributes.new_attributes.values;
         assert_eq!(values.name(), "Road Trip");

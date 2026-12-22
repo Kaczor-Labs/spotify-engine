@@ -498,7 +498,6 @@ mod tests {
                 })
                 .collect(),
             next_page_token: next.into(),
-            ..Default::default()
         }
     }
 

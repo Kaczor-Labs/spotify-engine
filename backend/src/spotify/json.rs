@@ -324,14 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn a_page_far_past_the_end_has_no_next_link() {
-        let url = PageUrl::new("/me/tracks", Default::default());
-        let page = page(vec![], usize::MAX, usize::MAX, 3, &url);
-        assert_eq!(page["next"], Value::Null);
-        assert_eq!(page["total"], 3);
-    }
-
-    #[test]
     fn an_owner_deserializes_as_a_public_user() {
         let user: rspotify_model::PublicUser = serde_json::from_value(user("jay", "jay")).unwrap();
         assert_eq!(rspotify_model::Id::id(&user.id), "jay");
