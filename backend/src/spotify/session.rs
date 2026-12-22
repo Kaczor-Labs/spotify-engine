@@ -23,6 +23,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(35);
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 /// The account type arrives in a packet right after the login.
 const PRODUCT_INFO_WAIT: Duration = Duration::from_secs(3);
+/// Callers hold the session slot meanwhile, so no request can go on.
+const DEALER_CLOSE_WAIT: Duration = Duration::from_secs(3);
 
 /// Where the reusable login of this device lives, and how the session names
 /// itself to Spotify.
@@ -72,10 +74,15 @@ impl SpotifySession {
     }
 
     /// A session that never connected, for tests that must not reach Spotify.
+    /// Its proxy is a closed loopback port, so librespot cannot either.
     #[cfg(test)]
     pub fn unconnected() -> Self {
+        let config = librespot_core::config::SessionConfig {
+            proxy: Some(url::Url::parse("http://127.0.0.1:1").expect("a valid address")),
+            ..Default::default()
+        };
         Self {
-            session: Session::new(librespot_core::config::SessionConfig::default(), None),
+            session: Session::new(config, None),
             http: super::test_http(),
             device_name: DEFAULT_DEVICE_NAME.into(),
             observer: tokio::sync::OnceCell::new(),
@@ -99,6 +106,16 @@ impl SpotifySession {
         self.observer.get().cloned()
     }
 
+    /// Puts `observer` where a registered one would be.
+    #[cfg(test)]
+    pub fn observe_with(&self, observer: Arc<Observer>) {
+        assert!(self.observer.set(observer).is_ok(), "one observer only");
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
     pub fn username(&self) -> String {
         self.session.username()
     }
@@ -114,14 +131,14 @@ async fn recycle_on_failure<T>(
     session: &Session,
     start: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    let mut retire = OnDrop(Some(|| session.shutdown()));
+    let mut retire_now = OnDrop(Some(|| session.shutdown()));
     let started = start.await;
     if started.is_ok() {
-        retire.disarm();
+        retire_now.disarm();
         return started;
     }
-    drop(retire);
-    session.dealer().close().await;
+    drop(retire_now);
+    retire(session).await;
     started
 }
 
@@ -177,10 +194,15 @@ async fn log_in(
 }
 
 /// Ends a session for good. The dealer's reconnect loop holds the session, so
-/// it is closed too or both stay alive.
+/// it is closed too or both stay alive. A loop that is just connecting does
+/// not see the close and may wait for the network without end, so it is
+/// aborted after [`DEALER_CLOSE_WAIT`].
 pub async fn retire(session: &Session) {
     session.shutdown();
-    session.dealer().close().await;
+    let closed = tokio::time::timeout(DEALER_CLOSE_WAIT, session.dealer().close()).await;
+    if closed.is_err() {
+        warn!("the dealer did not close in time; it was aborted");
+    }
 }
 
 /// Runs its action when dropped unless disarmed, so a cancelled future still

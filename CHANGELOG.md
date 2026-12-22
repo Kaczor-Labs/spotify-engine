@@ -32,3 +32,6 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 - Report an MPRIS `Seeked` position inside the track, as `Position` does.
 - Keep a Soloist build time or crash count at the edge of its number range from wrapping.
 - Say that a device name is limited to 64 bytes, not 64 characters.
+- Read the player state from Spotify again when the last push is older than 60 seconds, so a dead dealer or a machine that slept no longer reports old playback, and a resume is no longer skipped because of it.
+- Give up on a device registration after 15 seconds and on closing the dealer after 3, so a network change no longer blocks every request.
+- Answer `503` for each request that a login or logout stops, instead of leaving the host waiting.
