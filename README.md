@@ -116,6 +116,8 @@ To start a playlist at a track on the Soloist device, name the device and the po
 {"id":2,"command":"request","method":"PUT","path":"/me/player/play","query":{"device_id":"<soloist device id>"},"body":{"context_uri":"spotify:playlist:<id>","offset":{"position":12}}}
 ```
 
+A play request with a `position_ms` answers `501` and plays nothing, because the engine cannot start inside a track. Start playback, then send `PUT /me/player/seek` with `position_ms` in the query. Only a `position_ms` of `0` next to a `context_uri` or `uris` is accepted.
+
 A request that names a `device_id` goes straight to that device. Requests without one first connect to Spotify's device list to find the active device.
 
 The login is stored per device under `--state-dir` (default `$XDG_STATE_HOME/spotify-engine`, else `~/.local/state/spotify-engine`), mode `0700`. Pair each machine once; do not copy this directory between machines.

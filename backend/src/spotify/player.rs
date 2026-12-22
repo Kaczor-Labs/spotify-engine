@@ -532,11 +532,28 @@ fn play_uri(uri: &str) -> anyhow::Result<&str> {
     Ok(uri)
 }
 
+/// Refuses a play body whose `position_ms` would be lost: no device is known
+/// to honour it. Only a context starts at 0 by itself; a resume does not.
+fn check_position(body: &Value) -> anyhow::Result<()> {
+    let position = &body["position_ms"];
+    let starts_anew = body["context_uri"].is_string() || body["uris"].is_array();
+    match position.as_u64() {
+        Some(0) if starts_anew => Ok(()),
+        None if position.is_null() => Ok(()),
+        None => Err(api_error(StatusCode::BAD_REQUEST, "Invalid position_ms")),
+        Some(_) => Err(api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "Playing from position_ms is not supported; start playback, then seek",
+        )),
+    }
+}
+
 /// The `play` command for a Web API play body; `None` for a bare resume.
 fn play_command(body: Option<&Value>) -> anyhow::Result<Option<Value>> {
     let Some(body) = body.filter(|body| body.is_object()) else {
         return Ok(None);
     };
+    check_position(body)?;
     let offset = &body["offset"];
     // The index always goes along: a relinked track has another URI in the
     // context, and the URI alone would then start at the wrong place.
@@ -802,6 +819,33 @@ mod tests {
         .unwrap_err();
         let status = error.downcast::<SpotifyApiError>().unwrap().status;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_start_position_is_refused_not_ignored() {
+        let status = |body: Value| {
+            let refused = play_command(Some(&body)).err()?;
+            Some(refused.downcast::<SpotifyApiError>().unwrap().status)
+        };
+        let context = "spotify:playlist:x";
+        for (position, refused) in [
+            (json!(30_000), Some(StatusCode::NOT_IMPLEMENTED)),
+            (json!("30000"), Some(StatusCode::BAD_REQUEST)),
+            (json!(-1), Some(StatusCode::BAD_REQUEST)),
+            (json!(0), None),
+            (Value::Null, None),
+        ] {
+            let body = json!({ "context_uri": context, "position_ms": position });
+            assert_eq!(status(body), refused, "{position}");
+        }
+        let resume = |position| status(json!({ "position_ms": position }));
+        assert_eq!(resume(json!(30_000)), Some(StatusCode::NOT_IMPLEMENTED));
+        assert_eq!(
+            resume(json!(0)),
+            Some(StatusCode::NOT_IMPLEMENTED),
+            "a resume goes on where it stopped, not at the start"
+        );
+        assert_eq!(resume(Value::Null), None);
     }
 
     #[test]
