@@ -4,6 +4,7 @@ mod bridge;
 mod catalog;
 mod collection;
 mod device_login;
+mod exit_hook;
 mod json;
 mod library;
 mod metadata;

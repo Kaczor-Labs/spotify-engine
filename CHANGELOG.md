@@ -11,7 +11,7 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 - Let a search that waits for Spotify hold up only calls for the same search, not every other one.
 - Answer `401`, not `503`, when Spotify no longer takes the stored login, so the host can offer a new one.
 - Answer `503`, not `401`, when Spotify refuses the token of a running session, and connect again for the next request.
-- Keep the login when `SIGTERM`, `SIGINT` or `SIGHUP` stops the session during a connect, and keep a new login whose account type is late.
+- Keep the login in its place during a connect, so a signal, a crash or a power loss no longer signs the user out, and keep a new login whose account type is late.
 - Answer a failed Spotify call with the status Spotify sent, so a `412` stays `412`, and answer `503` for a collection reply that does not decode. Retry passing server errors on more idempotent reads.
 - Move to the next search hash only on HTTP `412` or `PersistedQueryNotFound`. Report any other search error instead of calling every hash retired.
 - Forget the cached playlist list after a playlist edit, and list the same playlists in `me/playlists` and `me/library/contains`.

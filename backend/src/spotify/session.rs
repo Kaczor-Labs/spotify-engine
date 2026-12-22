@@ -5,13 +5,12 @@
 use super::api::SpotifyApiError;
 use super::player::Observer;
 use super::transport::NativeApi;
-use super::{library, metadata, playlists, search};
-use crate::private::private_dir;
-use anyhow::{Result, anyhow};
+use super::{exit_hook, library, metadata, playlists, search};
+use crate::private::{private_dir, write_private};
+use anyhow::{Context, Result, anyhow};
 use librespot_core::{authentication::Credentials, cache::Cache, session::Session};
 use log::{info, warn};
 use reqwest::StatusCode;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -169,15 +168,16 @@ async fn shut_down_unless_kept(
 }
 
 /// Logs `session` in and checks the account. `None` means the session may
-/// stay; the refusal otherwise. `held` keeps the pending login until it is
-/// decided.
+/// stay; the refusal otherwise. A late account type fails the connect, but the
+/// login stays for the next one.
 async fn log_in(
     session: &Session,
     store: &CredentialStore,
-    held: &mut OnDrop<impl FnOnce()>,
     credentials: Credentials,
     fresh_login: bool,
 ) -> Result<Option<Connected>> {
+    exit_hook::arm(store.dir.join(CREDENTIALS))?;
+    let _until_checked = OnDrop(Some(exit_hook::disarm));
     let connected = tokio::time::timeout(CONNECT_TIMEOUT, session.connect(credentials, true))
         .await
         .map_err(|_| anyhow!("timed out after {}s", CONNECT_TIMEOUT.as_secs()))?;
@@ -186,36 +186,18 @@ async fn log_in(
         warn!("Spotify refused the login");
         return Ok(Some(refused));
     }
-    if fresh_login {
-        // An unverified new login must never be promoted by a dropped connect.
-        held.disarm();
+    match store.keep() {
+        Err(error) if fresh_login => return Err(error),
+        // Spotify just took the login that is stored.
+        Err(error) => warn!("the renewed login was not stored: {error:#}"),
+        Ok(()) => {}
     }
 
     let started = Instant::now();
     while session.get_user_attribute("type").is_none() && started.elapsed() < PRODUCT_INFO_WAIT {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    decide(store, held, session.get_user_attribute("type").as_deref())
-}
-
-/// Keeps the login that Spotify took, unless the account is not Premium. A
-/// late account type fails the connect, but the login stays for the next one.
-fn decide(
-    store: &CredentialStore,
-    held: &mut OnDrop<impl FnOnce()>,
-    account_type: Option<&str>,
-) -> Result<Option<Connected>> {
-    let checked = account_check(account_type);
-    held.disarm();
-    if matches!(checked, Ok(Some(_))) {
-        warn!(
-            "Spotify session refused: the account is not Premium ({})",
-            account_type.unwrap_or("unknown")
-        );
-    } else {
-        store.keep()?;
-    }
-    checked
+    account_check(session.get_user_attribute("type").as_deref())
 }
 
 /// What a connect error says about the login itself; `None` when the failure
@@ -313,8 +295,9 @@ enum Connected {
     NotPremium,
 }
 
-/// The login files of this device: `oauth/credentials.json`, and
-/// `oauth/pending/` while a connect decides whether the login may stay.
+/// The login file of this device, `oauth/credentials.json`, and
+/// `oauth/pending/`, where librespot saves the login of a connect. librespot
+/// writes in place, so a cut write there cannot damage the stored login.
 struct CredentialStore {
     state_dir: PathBuf,
     dir: PathBuf,
@@ -335,7 +318,11 @@ impl CredentialStore {
     fn prepare(&self) -> Result<()> {
         private_dir(&self.state_dir)?;
         private_dir(&self.dir)?;
-        private_dir(&self.pending)
+        private_dir(&self.pending)?;
+        match std::fs::remove_file(self.pending.join(CREDENTIALS)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
     }
 
     fn clear(&self) {
@@ -343,28 +330,19 @@ impl CredentialStore {
         let _ = std::fs::remove_file(self.pending.join(CREDENTIALS));
     }
 
-    /// librespot exits the process for a non-Premium account (`check_catalogue`),
-    /// so during a connect the login waits in `pending`. The returned guard moves
-    /// it back when the connect fails or is dropped; a crash leaves no login.
-    fn hold(&self) -> std::io::Result<OnDrop<impl FnOnce() + '_>> {
-        let missing_ok = |result: std::io::Result<()>| match result {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        };
-        missing_ok(std::fs::remove_file(self.pending.join(CREDENTIALS)))?;
-        missing_ok(std::fs::rename(
-            self.dir.join(CREDENTIALS),
-            self.pending.join(CREDENTIALS),
-        ))?;
-        Ok(OnDrop(Some(move || {
-            let _ = self.keep();
-        })))
-    }
-
+    /// Puts the login that librespot saved in place of the stored one, in one
+    /// step that a power loss cannot cut in half.
     fn keep(&self) -> Result<()> {
-        let file = self.dir.join(CREDENTIALS);
-        std::fs::rename(self.pending.join(CREDENTIALS), &file)?;
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+        let pending = self.pending.join(CREDENTIALS);
+        let login = std::fs::read(&pending).context("librespot saved no login")?;
+        // The parser's own error could quote the login.
+        serde_json::from_slice::<Credentials>(&login)
+            .map_err(|_| anyhow!("librespot saved an unreadable login"))?;
+        let stored = self.dir.join(CREDENTIALS);
+        if !std::fs::read(&stored).is_ok_and(|stored| stored == login) {
+            write_private(&stored, &login)?;
+        }
+        let _ = std::fs::remove_file(pending);
         Ok(())
     }
 }
@@ -373,6 +351,7 @@ impl CredentialStore {
 pub struct Sessions {
     device_name: String,
     credentials: CredentialStore,
+    librespot: librespot_core::config::SessionConfig,
     http: reqwest::Client,
     slot: Mutex<Slot>,
 }
@@ -382,6 +361,7 @@ impl Sessions {
         Self {
             device_name: config.device_name,
             credentials: CredentialStore::new(config.state_dir),
+            librespot: librespot_core::config::SessionConfig::default(),
             http,
             slot: Mutex::new(Slot::default()),
         }
@@ -444,11 +424,10 @@ impl Sessions {
             return Ok(Connected::NoLogin);
         };
         let session = Session::new(
-            librespot_core::config::SessionConfig::default(),
+            self.librespot.clone(),
             Some(Cache::new(Some(&store.pending), None, None, None)?),
         );
-        let mut held = store.hold()?;
-        let login = log_in(&session, store, &mut held, credentials, fresh_login);
+        let login = log_in(&session, store, credentials, fresh_login);
         if let Some(refused) = shut_down_unless_kept(&session, login).await? {
             return Ok(refused);
         }
@@ -505,7 +484,10 @@ fn still_failed(last_failure: Option<(Instant, Unavailable)>, now: Instant) -> O
 fn account_check(account_type: Option<&str>) -> Result<Option<Connected>> {
     match account_type {
         Some("premium") => Ok(None),
-        Some(_) => Ok(Some(Connected::NotPremium)),
+        Some(other) => {
+            warn!("Spotify session refused: the account is not Premium ({other})");
+            Ok(Some(Connected::NotPremium))
+        }
         None => Err(anyhow!(
             "Spotify sent no account type within {}s",
             PRODUCT_INFO_WAIT.as_secs()
@@ -566,27 +548,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_login_stays_when_its_account_type_is_late() {
-        let root = crate::private::test_dir("fresh-login");
-        let store = CredentialStore::new(root.clone());
-        let cached = |dir: &std::path::Path| Cache::new(Some(dir), None, None, None).unwrap();
-        let login = Credentials::with_password("user", "secret");
-        for (account_type, kept) in [(None, Some(login.clone())), (Some("free"), None)] {
-            store.clear();
-            store.prepare().unwrap();
-            let mut held = store.hold().unwrap();
-            cached(&store.pending).save_credentials(&login);
-            // What `log_in` does once Spotify took a new login.
-            held.disarm();
-            let decided = decide(&store, &mut held, account_type);
-            assert_eq!(decided.is_err(), account_type.is_none());
-            drop(held);
-            assert_eq!(cached(&store.dir).credentials(), kept, "{account_type:?}");
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn only_a_premium_account_gets_a_session() {
         assert!(matches!(account_check(Some("premium")), Ok(None)));
         assert!(matches!(
@@ -623,6 +584,41 @@ mod tests {
         assert!(!slot.not_premium);
         let cache = Cache::new(Some(&store.dir), None, None, None).unwrap();
         assert_eq!(cache.credentials(), Some(login));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_process_killed_during_a_connect_leaves_the_login_in_its_place() {
+        let root = crate::private::test_dir("killed");
+        let mut sessions = Sessions::new(
+            SessionConfig {
+                state_dir: root.clone(),
+                device_name: DEFAULT_DEVICE_NAME.into(),
+            },
+            super::super::test_http(),
+        );
+        // A proxy that never answers keeps the connect waiting, off the network.
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", proxy.local_addr().unwrap());
+        sessions.librespot.proxy = Some(url::Url::parse(&address).unwrap());
+        sessions.credentials.prepare().unwrap();
+        let stored = || Cache::new(Some(&sessions.credentials.dir), None, None, None).unwrap();
+        let login = Credentials::with_password("user", "secret");
+        stored().save_credentials(&login);
+
+        let mut connecting = Box::pin(sessions.current());
+        let _open = tokio::select! {
+            _ = &mut connecting => panic!("the connect must wait for the proxy"),
+            waiting = proxy.accept() => waiting.unwrap(),
+        };
+        // What the next start finds after SIGKILL or a power loss now. The
+        // connect still runs: dropping it would clean up, which a kill does not.
+        assert_eq!(stored().credentials(), Some(login));
+        // No other test connects with a login, so the hook is this one's.
+        let file = sessions.credentials.dir.join(CREDENTIALS);
+        assert_eq!(exit_hook::armed(), Some(file), "for a librespot exit");
+        drop(connecting);
+        assert_eq!(exit_hook::armed(), None);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -698,34 +694,35 @@ mod tests {
     }
 
     #[test]
-    fn a_login_stays_off_disk_until_the_account_is_premium() {
+    fn only_a_whole_login_of_this_connect_replaces_the_stored_one() {
+        use std::os::unix::fs::PermissionsExt;
         let root = crate::private::test_dir("login");
         let store = CredentialStore::new(root.clone());
         let (path, pending) = (&store.dir, &store.pending);
         let cached = |dir: &std::path::Path| Cache::new(Some(dir), None, None, None).unwrap();
-        let login = Credentials::with_password("user", "secret");
-        cached(path).save_credentials(&login);
-        cached(pending).save_credentials(&Credentials::with_password("stale", "old"));
+        let old = Credentials::with_password("user", "old");
+        let new = Credentials::with_password("user", "new");
+        store.prepare().unwrap();
+        cached(path).save_credentials(&old);
 
-        let mut held = store.hold().unwrap();
-        assert_eq!(cached(path).credentials(), None);
-        assert_eq!(cached(pending).credentials(), Some(login.clone()));
-        held.disarm();
-        drop(held);
-        assert_eq!(cached(path).credentials(), None);
+        assert!(store.keep().is_err(), "nothing was saved");
+        std::fs::write(pending.join(CREDENTIALS), r#"{"username":"us"#).unwrap();
+        assert!(store.keep().is_err(), "a cut write");
+        assert_eq!(cached(path).credentials(), Some(old.clone()));
 
+        cached(pending).save_credentials(&new);
+        store.prepare().unwrap();
+        assert!(store.keep().is_err(), "an earlier connect left it");
+        assert_eq!(cached(path).credentials(), Some(old));
+
+        cached(pending).save_credentials(&new);
         store.keep().unwrap();
-        assert_eq!(cached(path).credentials(), Some(login.clone()));
-        let mode = std::fs::metadata(path.join(CREDENTIALS))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(cached(path).credentials(), Some(new.clone()));
+        assert_eq!(cached(pending).credentials(), None);
+        let file = std::fs::metadata(path.join(CREDENTIALS)).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600);
 
-        drop(store.hold().unwrap());
-        assert_eq!(cached(path).credentials(), Some(login));
-
-        cached(pending).save_credentials(&Credentials::with_password("stale", "old"));
+        cached(pending).save_credentials(&new);
         store.clear();
         assert_eq!(cached(path).credentials(), None);
         assert_eq!(cached(pending).credentials(), None);

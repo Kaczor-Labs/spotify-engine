@@ -2,7 +2,7 @@
 //! authentication tokens are exposed to other local applications.
 use super::api::{Query, SpotifyApiError, api_error};
 use super::session::{SessionConfig, Unavailable};
-use super::{SpotifyClient, device_login::PendingLogin, router};
+use super::{SpotifyClient, device_login::PendingLogin, exit_hook, router};
 use anyhow::{Result, anyhow};
 use futures::future::{BoxFuture, FutureExt};
 use reqwest::StatusCode;
@@ -239,16 +239,18 @@ pub async fn serve(options: Options) -> Result<()> {
         options.idle_timeout,
         stop.clone(),
     );
-    tokio::select! {
+    let ended = tokio::select! {
         served = served => served,
         // A host that does not read its pipe must not keep the process alive.
         () = async { stop.await; tokio::time::sleep(STOP_WAIT).await } => Ok(()),
-    }
+    };
+    // The process exits next, by its own will, maybe with a connect cut short.
+    exit_hook::disarm();
+    ended
 }
 
-/// Resolves on SIGTERM, SIGINT or SIGHUP. A signal that just killed the
-/// process during a connect would lose the login, which waits outside its
-/// place until Spotify has answered.
+/// Resolves on SIGTERM, SIGINT or SIGHUP, so requests and the session end
+/// cleanly.
 fn stop_signal() -> Result<impl Future<Output = ()>> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
