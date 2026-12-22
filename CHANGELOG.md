@@ -4,14 +4,16 @@ Changes to this fork. The upstream Omarchy-Spotify history lives on the `upstrea
 
 ## Unreleased
 
-- Give up on a Soloist build server that sends nothing for 10 seconds, so it no longer holds up a build that still works.
+- Give up on a Soloist build server that sends nothing for 10 seconds, and on a renewal that takes over 60 seconds, so neither holds up a build that still works.
 - Refuse a play request with a `position_ms` instead of ignoring the position and answering `200`.
 - Send a play that follows a pause, instead of skipping it while the last push still says that the player runs.
 - Keep the pairing going through a network drop or a failing Spotify server while its code is valid.
-- Let a search that waits for Spotify hold up only calls for the same search, not every other one.
+- Let a search that waits for Spotify hold up only calls for the same search, not every other one, and give its failure to all of them.
 - Answer `401`, not `503`, when Spotify no longer takes the stored login, so the host can offer a new one.
 - Answer `503`, not `401`, when Spotify refuses the token of a running session, and connect again for the next request.
 - Keep the login in its place during a connect, so a signal, a crash or a power loss no longer signs the user out, and keep a new login whose account type is late.
+- Replace the stored login only after the account check of a new one, so a cancelled or refused login leaves it in place, and give each connect its own folder, so two engines on one state directory do not mix their logins.
+- Remove every login file on logout, those a killed process left behind too.
 - Answer a failed Spotify call with the status Spotify sent, so a `412` stays `412`, and answer `503` for a collection reply that does not decode. Retry passing server errors on more idempotent reads.
 - Move to the next search hash only on HTTP `412` or `PersistedQueryNotFound`. Report any other search error instead of calling every hash retired.
 - Forget the cached playlist list after a playlist edit, and list the same playlists in `me/playlists` and `me/library/contains`.
