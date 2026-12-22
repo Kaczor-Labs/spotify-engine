@@ -76,6 +76,13 @@ pub fn replace_symlink(target: &Path, link: &Path) -> Result<()> {
     replaced.with_context(|| format!("could not update {}", link.display()))
 }
 
+/// Every test that starts a program holds this, so those tests run one at a
+/// time. A new process starts with a copy of each file that is open here. When
+/// another test is unpacking a program at that moment, the program stays open
+/// for writing and cannot run: "text file busy".
+#[cfg(test)]
+pub static STARTS_PROGRAMS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 pub fn test_dir(label: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU32, Ordering};
