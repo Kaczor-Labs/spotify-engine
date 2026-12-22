@@ -11,8 +11,9 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 /// Persisted query hashes, newest first. Spotify rotates them every few
 /// months and answers a retired one with HTTP 412; the next one is tried then.
@@ -137,11 +138,36 @@ where
     ))
 }
 
-type Answers = HashMap<(String, usize, usize), (Value, Instant)>;
+/// A search: its term, offset and limit.
+type Key = (String, usize, usize);
+/// The answer and when it came; empty while the search still runs.
+type Slot = Arc<OnceCell<(Value, Instant)>>;
 
-/// Pathfinder answers of this session, by term, offset and limit.
+/// Pathfinder answers of this session. Each search waits in its own slot, so
+/// calls for one search share an answer and a stuck one holds up no other.
 #[derive(Default)]
-pub struct Cache(Mutex<Answers>);
+pub struct Cache(Mutex<HashMap<Key, Slot>>);
+
+impl Cache {
+    /// The recent answer for `key`, or else the one `ask` gets.
+    async fn answer<F>(&self, key: Key, ask: impl FnOnce() -> F) -> anyhow::Result<Value>
+    where
+        F: Future<Output = anyhow::Result<Value>>,
+    {
+        let slot = {
+            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            slots.retain(|_, slot| match slot.get() {
+                Some((_, at)) => at.elapsed() < RESULT_TTL,
+                // A search that failed or was cancelled leaves an empty slot.
+                None => Arc::strong_count(slot) > 1,
+            });
+            slots.entry(key).or_default().clone()
+        };
+        let asked = || async { anyhow::Ok((ask().await?, Instant::now())) };
+        let (answer, _) = slot.get_or_try_init(asked).await?;
+        Ok(answer.clone())
+    }
+}
 
 /// Web API field filters (`track:"x" artist:"y"`, `isrc:CODE`) as plain search
 /// terms: Pathfinder takes free text.
@@ -169,12 +195,6 @@ async fn search_v2(
     offset: usize,
     limit: usize,
 ) -> anyhow::Result<Value> {
-    let mut cache = session.caches().search.0.lock().await;
-    cache.retain(|_, (_, at)| at.elapsed() < RESULT_TTL);
-    let key = (term.to_string(), offset, limit);
-    if let Some((value, _)) = cache.get(&key) {
-        return Ok(value.clone());
-    }
     let variables = json!({
       "searchTerm": term,
       "offset": offset,
@@ -186,20 +206,22 @@ async fn search_v2(
       "includeLocalConcertsField": false,
       "includeAuthors": false,
     });
-    let api = session.api();
-    let start = hashes.working.load(Ordering::Relaxed);
-    let (index, result) = rotate(&hashes.hashes, start, |hash| {
-        let variables = variables.clone();
-        let api = &api;
-        async move {
-            api.pathfinder_query("searchDesktop", &hash, variables)
-                .await
-        }
-    })
-    .await?;
-    hashes.working.store(index, Ordering::Relaxed);
-    cache.insert(key, (result.clone(), Instant::now()));
-    Ok(result)
+    let api = &session.api();
+    let ask = async || {
+        let start = hashes.working.load(Ordering::Relaxed);
+        let (index, result) = rotate(&hashes.hashes, start, |hash| {
+            let variables = variables.clone();
+            async move {
+                api.pathfinder_query("searchDesktop", &hash, variables)
+                    .await
+            }
+        })
+        .await?;
+        hashes.working.store(index, Ordering::Relaxed);
+        Ok(result)
+    };
+    let key = (term.to_string(), offset, limit);
+    session.caches().search.answer(key, ask).await
 }
 
 fn uris(section: &Value, pointer: &str) -> Vec<String> {
@@ -468,6 +490,42 @@ mod tests {
         assert_eq!(calls, 1, "a plain GraphQL error is no retired hash");
         assert!(!error.to_string().contains("retired"), "{error}");
         assert!(error.to_string().contains("searchTerm"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stuck_search_holds_up_only_its_own_repeats() {
+        use futures::FutureExt;
+        let cache = Cache::default();
+        let key = |term: &str| (term.to_string(), 0, 20);
+        let (send, answer) = tokio::sync::oneshot::channel::<Value>();
+        let mut stuck = Box::pin(cache.answer(key("a"), || async { Ok(answer.await?) }));
+        assert!(stuck.as_mut().now_or_never().is_none());
+
+        let other = cache.answer(key("b"), || async { Ok(json!("b")) });
+        let other = other.now_or_never().expect("b does not wait for a");
+        assert_eq!(other.unwrap(), "b");
+
+        let unasked = || async { Err(anyhow::anyhow!("asked twice")) };
+        let mut repeat = Box::pin(cache.answer(key("a"), unasked));
+        assert!(repeat.as_mut().now_or_never().is_none());
+        send.send(json!("a")).unwrap();
+        assert_eq!(stuck.await.unwrap(), "a");
+        assert_eq!(repeat.await.unwrap(), "a", "one answer serves both");
+        assert_eq!(cache.answer(key("a"), unasked).await.unwrap(), "a");
+    }
+
+    #[tokio::test]
+    async fn a_failed_search_is_asked_again_and_leaves_nothing_behind() {
+        let cache = Cache::default();
+        let key = |term: &str| (term.to_string(), 0, 20);
+        let failed = || async { Err(anyhow::anyhow!("offline")) };
+        assert!(cache.answer(key("a"), failed).await.is_err());
+        let again = cache.answer(key("a"), || async { Ok(json!("a")) }).await;
+        assert_eq!(again.unwrap(), "a");
+        assert!(cache.answer(key("b"), failed).await.is_err());
+        assert!(cache.answer(key("c"), failed).await.is_err());
+        let slots = cache.0.lock().unwrap();
+        assert!(!slots.contains_key(&key("b")), "an empty slot is dropped");
     }
 
     #[test]
