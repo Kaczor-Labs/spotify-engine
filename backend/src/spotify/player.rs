@@ -21,14 +21,42 @@ use librespot_protocol::devices::DeviceType;
 use protobuf::{EnumOrUnknown, MessageField};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, SystemTime};
 
 const CONNECTION_ID_TIMEOUT: Duration = Duration::from_secs(10);
+/// librespot's own HTTP client waits forever on a dead connection.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
+/// An older cluster is read again before it is used. librespot's dealer can
+/// stop without ending its streams, and nothing is pushed during sleep.
+const CLUSTER_MAX_AGE: Duration = Duration::from_secs(60);
 const QUEUE_LENGTH: usize = 20;
 
+/// A cluster and when Spotify sent it, by the wall clock: `Instant` stands
+/// still while the machine sleeps.
+struct Seen {
+    cluster: Cluster,
+    at: SystemTime,
+}
+
+impl Seen {
+    fn now(cluster: Cluster) -> Self {
+        Self {
+            cluster,
+            at: SystemTime::now(),
+        }
+    }
+
+    /// A time in the future means the clock was moved, so the age is unknown.
+    fn is_recent(&self) -> bool {
+        self.at.elapsed().is_ok_and(|age| age < CLUSTER_MAX_AGE)
+    }
+}
+
 pub struct Observer {
-    cluster: Mutex<Cluster>,
+    seen: Mutex<Seen>,
+    /// Held while the cluster is read again, so one read serves all waiting.
+    refresh: tokio::sync::Mutex<()>,
 }
 
 impl Observer {
@@ -50,9 +78,7 @@ impl Observer {
             .map_err(|_| anyhow!("no dealer connection id"))?
             .ok_or_else(|| anyhow!("dealer closed"))??;
         session.set_connection_id(&connection_id);
-        let observer = Arc::new(Self {
-            cluster: Mutex::new(register(&api, session, &device_name).await?),
-        });
+        let observer = Arc::new(Self::new(register(&api, session, &device_name).await?));
 
         let api = Arc::new(api);
         let register_again = {
@@ -76,17 +102,46 @@ impl Observer {
         Ok(observer)
     }
 
-    fn cluster(&self) -> Cluster {
-        self.cluster
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    fn new(cluster: Cluster) -> Self {
+        Self {
+            seen: Mutex::new(Seen::now(cluster)),
+            refresh: tokio::sync::Mutex::default(),
+        }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The cluster while it is recent enough to act on.
+    fn recent(&self) -> Option<Cluster> {
+        let seen = self.seen();
+        seen.is_recent().then(|| seen.cluster.clone())
+    }
+
+    /// The recent cluster, or else the one `read` gets from Spotify.
+    async fn cluster_or<F>(&self, read: impl FnOnce() -> F) -> anyhow::Result<Cluster>
+    where
+        F: Future<Output = anyhow::Result<Cluster>>,
+    {
+        let _one = self.refresh.lock().await;
+        if let Some(cluster) = self.recent() {
+            return Ok(cluster);
+        }
+        let before = self.seen().at;
+        let cluster = read().await?;
+        let mut seen = self.seen();
+        // A push that came during the read is newer than its answer.
+        if seen.at == before {
+            *seen = Seen::now(cluster);
+        }
+        Ok(seen.cluster.clone())
     }
 
     /// A device that just got a transfer or a targeted command is active, before
     /// the dealer pushes the cluster that says so.
     fn assume_active(&self, device_id: &str, playing: Option<bool>) {
-        let mut cluster = self.cluster.lock().unwrap_or_else(|e| e.into_inner());
+        let cluster = &mut self.seen().cluster;
         cluster.active_device_id = device_id.to_string();
         if let Some(playing) = playing {
             let state = cluster.player_state.mut_or_insert_default();
@@ -107,9 +162,28 @@ fn connection_id(message: Message) -> Result<String, librespot_core::Error> {
         .ok_or_else(|| librespot_core::Error::unavailable("no Spotify-Connection-Id"))
 }
 
-/// Keeps the observer's cluster current. Returns when the dealer stops, the
-/// observer is dropped or a register after a reconnect fails, as each leaves
-/// the cluster stale for good.
+/// The observer and a cluster no older than [`CLUSTER_MAX_AGE`]. A failed read
+/// ends the session, so the next request connects a fresh one.
+async fn observed(session: &SpotifySession) -> anyhow::Result<(Arc<Observer>, Cluster)> {
+    let observer = session.observer().await?;
+    let core = session.session();
+    let read = || async {
+        if core.is_invalid() {
+            return Err(anyhow!("the Spotify session ended"));
+        }
+        let answer = register(&session.api(), core, session.device_name()).await;
+        if answer.is_err() {
+            core.shutdown();
+        }
+        answer
+    };
+    let cluster = observer.cluster_or(read).await?;
+    Ok((observer, cluster))
+}
+
+/// Keeps the observer's cluster current. Returns when the dealer closes its
+/// streams, the observer is dropped or a register after a reconnect fails, as
+/// each leaves the cluster stale for good.
 async fn follow<R, F>(
     mut connection_ids: impl Stream<Item = Result<String, librespot_core::Error>> + Unpin,
     mut updates: impl Stream<Item = Result<ClusterUpdate, librespot_core::Error>> + Unpin,
@@ -149,7 +223,7 @@ async fn follow<R, F>(
             return;
         };
         if let Some(cluster) = cluster {
-            *observer.cluster.lock().unwrap_or_else(|e| e.into_inner()) = cluster;
+            *observer.seen() = Seen::now(cluster);
         }
     }
 }
@@ -186,7 +260,10 @@ async fn register(
         }),
         ..Default::default()
     };
-    api.put_connect_state(&request).await.map_err(Into::into)
+    tokio::time::timeout(REGISTER_TIMEOUT, api.put_connect_state(&request))
+        .await
+        .map_err(|_| anyhow!("Spotify did not answer the device registration"))?
+        .map_err(Into::into)
 }
 
 fn device_type(device_type: DeviceType) -> &'static str {
@@ -273,7 +350,7 @@ fn progress_ms(cluster: &Cluster, now_ms: i64) -> i64 {
 
 /// `GET me/player`: no body when no device is active, as the Web API answers 204.
 pub async fn playback_state(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = session.observer().await?.cluster();
+    let (_, cluster) = observed(session).await?;
     let Some(device) = cluster.device.get(&cluster.active_device_id) else {
         return Ok(Value::Null);
     };
@@ -311,7 +388,7 @@ pub async fn playback_state(session: &SpotifySession) -> anyhow::Result<Value> {
 }
 
 pub async fn devices(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = session.observer().await?.cluster();
+    let (_, cluster) = observed(session).await?;
     let own_id = session.session().device_id().to_string();
     let devices: Vec<Value> = visible_devices(&cluster, &own_id)
         .map(|(id, info)| device_json(id, info, *id == cluster.active_device_id))
@@ -320,7 +397,7 @@ pub async fn devices(session: &SpotifySession) -> anyhow::Result<Value> {
 }
 
 pub async fn queue(session: &SpotifySession) -> anyhow::Result<Value> {
-    let cluster = session.observer().await?.cluster();
+    let (_, cluster) = observed(session).await?;
     let state = &cluster.player_state;
     let next: Vec<String> = state
         .next_tracks
@@ -378,9 +455,9 @@ async fn resolve_target(session: &SpotifySession, query: Query<'_>) -> anyhow::R
             observer: session.started_observer(),
         });
     }
-    let observer = session.observer().await?;
+    let (observer, cluster) = observed(session).await?;
     Ok(Target {
-        id: active_device(&observer.cluster())?,
+        id: active_device(&cluster)?,
         named: false,
         observer: Some(observer),
     })
@@ -507,8 +584,9 @@ pub async fn play(
     let command = match play {
         Some(play) => play,
         None => {
-            let observer = target.observer.as_ref();
-            if observer.is_some_and(|observer| is_playing_on(&observer.cluster(), &target.id)) {
+            // Only a recent cluster can say that there is nothing to resume.
+            let cluster = target.observer.as_ref().and_then(|o| o.recent());
+            if cluster.is_some_and(|cluster| is_playing_on(&cluster, &target.id)) {
                 return Ok(Value::Null);
             }
             json!({ "endpoint": "resume" })
@@ -641,8 +719,8 @@ fn transfer_source(cluster: &Cluster, to: &str) -> String {
 /// `PUT me/player` with `{"device_ids": [id], "play": bool}`.
 pub async fn transfer(session: &SpotifySession, body: Option<&Value>) -> anyhow::Result<Value> {
     let (to, play) = transfer_target(body)?;
-    let observer = session.observer().await?;
-    let from = transfer_source(&observer.cluster(), to);
+    let (observer, cluster) = observed(session).await?;
+    let from = transfer_source(&cluster, to);
     let request = TransferRequest {
         transfer_options: TransferOptions {
             restore_paused: Some(if play { "resume" } else { "pause" }.to_string()),
@@ -1032,23 +1110,90 @@ mod tests {
 
     #[test]
     fn an_assumed_device_is_active_before_the_dealer_says_so() {
-        let observer = Observer {
-            cluster: Mutex::new(Cluster::new()),
-        };
+        let observer = Observer::new(Cluster::new());
         observer.assume_active("phone", Some(false));
-        let cluster = observer.cluster();
+        let cluster = observer.recent().unwrap();
         assert_eq!(cluster.active_device_id, "phone");
         assert!(!is_playing_on(&cluster, "phone"), "a paused transfer");
         observer.assume_active("phone", Some(true));
-        assert!(is_playing_on(&observer.cluster(), "phone"));
+        assert!(is_playing_on(&observer.recent().unwrap(), "phone"));
+    }
+
+    fn playing_on(device_id: &str) -> Cluster {
+        let mut cluster = Cluster::new();
+        cluster.active_device_id = device_id.into();
+        cluster.player_state.mut_or_insert_default().is_playing = true;
+        cluster
+    }
+
+    /// An observer whose last push came `age` ago.
+    fn observer_seen(cluster: Cluster, age: Duration) -> Observer {
+        let observer = Observer::new(cluster);
+        observer.seen().at = SystemTime::now() - age;
+        observer
+    }
+
+    #[tokio::test]
+    async fn an_old_cluster_is_read_again_and_a_recent_one_is_not() {
+        let observer = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE / 2);
+        let unread = || async { Err(anyhow!("must not be read")) };
+        let cluster = observer.cluster_or(unread).await.unwrap();
+        assert_eq!(cluster.active_device_id, "phone");
+
+        let observer = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE);
+        let fresh = || async { Ok(playing_on("speaker")) };
+        let cluster = observer.cluster_or(fresh).await.unwrap();
+        assert_eq!(cluster.active_device_id, "speaker");
+        assert!(
+            observer.cluster_or(unread).await.is_ok(),
+            "now it is recent"
+        );
+
+        let observer = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE);
+        let pushed = || async {
+            *observer.seen() = Seen::now(playing_on("tv"));
+            Ok(playing_on("speaker"))
+        };
+        let cluster = observer.cluster_or(pushed).await.unwrap();
+        assert_eq!(
+            cluster.active_device_id, "tv",
+            "a push during the read wins"
+        );
+
+        observer.seen().at = SystemTime::now() + CLUSTER_MAX_AGE;
+        assert!(observer.recent().is_none(), "the clock was moved back");
+    }
+
+    #[tokio::test]
+    async fn an_old_cluster_ends_the_session_when_it_cannot_be_read_again() {
+        let session = SpotifySession::unconnected();
+        let old = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE);
+        session.observe_with(Arc::new(old));
+        assert!(playback_state(&session).await.is_err());
+        assert!(
+            session.session().is_invalid(),
+            "the next request reconnects"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_cluster_never_stands_in_for_a_resume() {
+        let query = pairs(&[("device_id", "phone")]);
+        let resume = async |age| {
+            let session = SpotifySession::unconnected();
+            session.observe_with(Arc::new(observer_seen(playing_on("phone"), age)));
+            play(&session, Query::new(&query), None).await
+        };
+        let playing = resume(Duration::ZERO).await;
+        assert_eq!(playing.unwrap(), Value::Null, "it plays already");
+        // The unconnected session cannot send, so an error says it was tried.
+        assert!(resume(CLUSTER_MAX_AGE).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn the_observer_stops_when_the_dealer_ends_or_a_register_fails() {
         use futures::channel::mpsc::unbounded;
-        let observer = Arc::new(Observer {
-            cluster: Mutex::default(),
-        });
+        let observer = Arc::new(Observer::new(Cluster::new()));
         let cluster = |id: &str| Cluster {
             active_device_id: id.into(),
             ..Default::default()
@@ -1066,7 +1211,7 @@ mod tests {
             Arc::downgrade(&observer),
         )
         .await;
-        assert_eq!(observer.cluster().active_device_id, "a");
+        assert_eq!(observer.recent().unwrap().active_device_id, "a");
 
         let (ids, id_stream) = unbounded();
         let (_updates, update_stream) = unbounded::<Result<ClusterUpdate, _>>();

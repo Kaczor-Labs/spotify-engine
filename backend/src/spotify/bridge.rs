@@ -199,10 +199,21 @@ impl InFlight {
         }
     }
 
-    async fn abort_all(&mut self) {
-        self.handles.clear();
+    /// Stops every request and returns the ids of those that did not answer.
+    async fn abort_all(&mut self) -> Vec<u64> {
         self.jobs.abort_all();
-        while self.jobs.join_next().await.is_some() {}
+        let mut aborted = Vec::new();
+        while let Some(ended) = self.jobs.join_next().await {
+            aborted.extend(ended.err().map(|error| error.id()));
+        }
+        let mut unanswered: Vec<u64> = self
+            .handles
+            .drain()
+            .filter(|(_, handle)| aborted.contains(&handle.id()))
+            .map(|(id, _)| id)
+            .collect();
+        unanswered.sort_unstable();
+        unanswered
     }
 }
 
@@ -268,6 +279,16 @@ impl LineReader {
     }
 }
 
+/// Stops every request for a login or logout and answers each one, so the
+/// host does not wait for it.
+async fn stop_requests(in_flight: &mut InFlight, tx: &mpsc::Sender<Value>) -> Result<()> {
+    for id in in_flight.abort_all().await {
+        let error = "Stopped by a login or logout";
+        tx.send(response(id, 503, Value::Null, error)).await?;
+    }
+    Ok(())
+}
+
 async fn serve_io<R, W>(
     client: Arc<SpotifyClient>,
     input: R,
@@ -326,14 +347,14 @@ where
                 continue;
             }
             Command::Logout => {
-                in_flight.abort_all().await;
+                stop_requests(&mut in_flight, &tx).await?;
                 client.sessions.forget().await;
                 tx.send(response(id, 200, json!({"logged_in":false}), ""))
                     .await?;
                 break;
             }
             Command::Login => {
-                in_flight.abort_all().await;
+                stop_requests(&mut in_flight, &tx).await?;
                 Box::pin(log_in(client.clone(), tx.clone(), id))
             }
             Command::Status => timed(status(client.clone())),
@@ -653,6 +674,28 @@ mod tests {
             "an aborted id is free"
         );
         in_flight.abort_all().await;
+    }
+
+    #[tokio::test]
+    async fn a_login_answers_the_requests_it_stops() {
+        let mut in_flight = InFlight::default();
+        assert!(in_flight.start(1, async {}).is_ok());
+        for id in 2..=4 {
+            assert!(in_flight.start(id, std::future::pending()).is_ok());
+        }
+        in_flight.cancel(3);
+        while !in_flight.handles[&1].is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let (tx, mut replies) = mpsc::channel(8);
+        stop_requests(&mut in_flight, &tx).await.unwrap();
+        drop(tx);
+        let mut answered = Vec::new();
+        while let Some(reply) = replies.recv().await {
+            assert_eq!(reply["status"], 503, "{reply}");
+            answered.push(reply["id"].clone());
+        }
+        assert_eq!(answered, [2, 4], "1 answered itself and 3 was cancelled");
     }
 
     #[tokio::test]

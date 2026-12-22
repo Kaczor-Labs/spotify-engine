@@ -102,10 +102,10 @@ The host starts it on demand and talks newline-delimited JSON on stdin and stdou
 | Command | What it does |
 | --- | --- |
 | `status` | Says whether this device has a usable login. |
-| `login` | Starts Spotify's device pairing. A `{"type":"pairing","id":…,"url":…,"code":…}` line comes first; the response follows when the user has approved. |
+| `login` | Stops the requests still running, each with a `503`, and starts Spotify's device pairing. A `{"type":"pairing","id":…,"url":…,"code":…}` line comes first; the response follows when the user has approved. |
 | `logout` | Forgets the login and ends the session. |
 | `request` | Runs one Web-API-shaped call given as `method`, `path`, `query` and `body`: search, library, liked songs, playlists, devices, queue and player control. |
-| `cancel_request` | Aborts the request named by `request_id`. |
+| `cancel_request` | Aborts the request named by `request_id`, which then gets no response. |
 | `token` | Returns a short-lived access token for this login. |
 
 A response carries the HTTP-like `status`: `400` for a line or a request the engine cannot read, `401` without a login, `403` when the account is not Premium, `503` when Spotify cannot be reached.
