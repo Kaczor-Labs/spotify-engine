@@ -398,7 +398,34 @@ mod tests {
             "library",
             "abc",
         ];
+        const ID_TEMPLATES: &[(Method, &str, &str)] = &[
+            (Method::GET, "albums", "tracks"),
+            (Method::GET, "artists", "top-tracks"),
+            (Method::GET, "artists", "related-artists"),
+            (Method::GET, "artists", "albums"),
+            (Method::GET, "shows", "episodes"),
+            (Method::GET, "playlists", "items"),
+            (Method::POST, "playlists", "items"),
+            (Method::DELETE, "playlists", "tracks"),
+            (Method::PUT, "playlists", "items"),
+        ];
         prop::check("route_empty_segments", |rng, case| {
+            // Real route templates with an empty middle id segment must be rejected,
+            // while the same templates with a non-empty id must parse.
+            let (tpl_method, prefix, suffix) = prop::pick(rng, ID_TEMPLATES);
+            let empty_id_path = format!("/{prefix}//{suffix}");
+            assert_eq!(
+                Route::parse(tpl_method, &empty_id_path),
+                None,
+                "case {case}: {tpl_method} {empty_id_path:?} must be rejected"
+            );
+            let valid_id = prop::spotify_id(rng, 12);
+            let valid_path = format!("/{prefix}/{valid_id}/{suffix}");
+            assert!(
+                Route::parse(tpl_method, &valid_path).is_some(),
+                "case {case}: {tpl_method} {valid_path:?} must parse"
+            );
+
             let method = prop::pick(rng, METHODS);
             let count = rng.random_range(1..=5);
             let segments: Vec<&str> = (0..count).map(|_| *prop::pick(rng, PARTS)).collect();

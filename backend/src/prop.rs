@@ -8,9 +8,9 @@ pub const CASES: usize = 256;
 
 fn seed_for(name: &str) -> u64 {
     if let Ok(raw) = std::env::var("SPOTIFY_ENGINE_PROP_SEED") {
-        if let Ok(seed) = raw.parse::<u64>() {
-            return seed;
-        }
+        return raw
+            .parse::<u64>()
+            .unwrap_or_else(|error| panic!("invalid SPOTIFY_ENGINE_PROP_SEED={raw:?}: {error}"));
     }
     // FNV-1a 64-bit hash so every property gets its own stable seed.
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -21,11 +21,35 @@ fn seed_for(name: &str) -> u64 {
     hash
 }
 
+/// Prints the seed and failing case when a property panics while unwinding.
+struct SeedGuard<'a> {
+    name: &'a str,
+    seed: u64,
+    case: usize,
+}
+
+impl Drop for SeedGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "property `{}` failed on case {} (SPOTIFY_ENGINE_PROP_SEED={})",
+                self.name, self.case, self.seed
+            );
+        }
+    }
+}
+
 /// Runs `property` `CASES` times with a deterministic RNG for `name`.
 pub fn check(name: &str, mut property: impl FnMut(&mut StdRng, usize)) {
     let seed = seed_for(name);
     let mut rng = StdRng::seed_from_u64(seed);
+    let mut guard = SeedGuard {
+        name,
+        seed,
+        case: 0,
+    };
     for case in 0..CASES {
+        guard.case = case;
         property(&mut rng, case);
     }
 }
@@ -38,7 +62,13 @@ pub async fn check_async(
 ) {
     let seed = seed_for(name);
     let mut rng = StdRng::seed_from_u64(seed);
+    let mut guard = SeedGuard {
+        name,
+        seed,
+        case: 0,
+    };
     for case in 0..cases {
+        guard.case = case;
         property(&mut rng, case).await;
     }
 }

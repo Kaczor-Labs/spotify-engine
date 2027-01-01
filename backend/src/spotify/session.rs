@@ -844,9 +844,21 @@ mod tests {
     #[test]
     fn prop_valid_device_name_enforces_byte_limit_and_no_controls() {
         use crate::prop;
+        use rand::Rng;
 
+        const CLEAN_UTF8: &[char] = &['a', 'Z', '0', ' ', '-', '_', 'ą', 'ł', 'ż', '🎵'];
         prop::check("session_device_name", |rng, case| {
-            let raw = prop::hostile_string(rng, 80);
+            // Half the cases have NO control characters and include multi-byte UTF-8
+            // strings with <= 64 chars but > 64 bytes, so a char-count bug is caught.
+            let raw = match rng.random_range(0..3) {
+                0 => prop::string_from(rng, CLEAN_UTF8, 70),
+                1 => {
+                    let count = rng.random_range(17..=64);
+                    let ch = *prop::pick(rng, &['ą', 'ł', 'ż', '🎵']);
+                    ch.to_string().repeat(count)
+                }
+                _ => prop::hostile_string(rng, 80),
+            };
             let trimmed = raw.trim();
             let expected_ok = !trimmed.is_empty()
                 && trimmed.len() <= 64
@@ -869,10 +881,21 @@ mod tests {
         use crate::prop;
         use rand::Rng;
 
+        const ACCOUNT_TYPES: &[&str] = &[
+            "premium", "Premium", "PREMIUM", "premium ", "free", "open", "",
+        ];
         prop::check("session_slot_and_account", |rng, case| {
-            // `account_check`: only "premium" passes; missing product info is a
+            // `account_check`: only exact "premium" passes; missing product info is a
             // transient error (never NotPremium); anything else is NotPremium.
-            let raw_type = prop::hostile_string(rng, 12);
+            assert!(
+                matches!(account_check(Some("premium")), Ok(None)),
+                "case {case}: exact premium must pass"
+            );
+            let raw_type = if rng.random_bool(0.5) {
+                (*prop::pick(rng, ACCOUNT_TYPES)).to_string()
+            } else {
+                prop::hostile_string(rng, 12)
+            };
             let checked = account_check(Some(&raw_type));
             if raw_type == "premium" {
                 assert!(matches!(checked, Ok(None)), "case {case}");
@@ -884,44 +907,58 @@ mod tests {
             }
             assert!(account_check(None).is_err(), "case {case}");
 
-            // `install` + `still_failed` transitions for refusal vs offline vs no login.
+            // `install` + `still_failed` transitions for each distinct outcome.
             let mut slot = Slot::default();
-            let outcome = match rng.random_range(0..4) {
+            let kind = rng.random_range(0..4);
+            let outcome = match kind {
                 0 => Ok(Connected::NoLogin),
                 1 => Ok(Connected::LoginRefused),
                 2 => Ok(Connected::NotPremium),
                 _ => Err(anyhow!("network error")),
             };
             let result = install(&mut slot, outcome);
-            match result {
-                Err(Unavailable::NoLogin) => {
+            match kind {
+                0 => {
+                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
                     assert!(!slot.not_premium, "case {case}");
-                    if let Some((at, reason)) = slot.last_failure {
-                        assert_eq!(reason, Unavailable::NoLogin, "case {case}");
-                        let elapsed = Duration::from_secs(rng.random_range(0..=90));
-                        let cached = still_failed(Some((at, reason)), at + elapsed);
-                        assert_eq!(
-                            cached.is_some(),
-                            elapsed < RETRY_AFTER_FAILURE,
-                            "case {case}"
-                        );
-                    }
+                    assert!(
+                        slot.last_failure.is_none(),
+                        "case {case}: NoLogin must not set backoff"
+                    );
                 }
-                Err(Unavailable::Offline) => {
+                1 => {
+                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
+                    assert!(!slot.not_premium, "case {case}");
+                    let (at, reason) = slot
+                        .last_failure
+                        .expect("LoginRefused must record a retry backoff");
+                    assert_eq!(reason, Unavailable::NoLogin, "case {case}");
+                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                    assert_eq!(
+                        still_failed(Some((at, reason)), at + elapsed),
+                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::NoLogin),
+                        "case {case}"
+                    );
+                }
+                2 => {
+                    assert!(
+                        matches!(result, Err(Unavailable::NotPremium)),
+                        "case {case}"
+                    );
+                    assert!(slot.not_premium, "case {case}");
+                }
+                _ => {
+                    assert!(matches!(result, Err(Unavailable::Offline)), "case {case}");
                     assert!(!slot.not_premium, "case {case}");
                     let (at, reason) = slot.last_failure.expect("offline must record failure");
                     assert_eq!(reason, Unavailable::Offline, "case {case}");
                     let elapsed = Duration::from_secs(rng.random_range(0..=90));
                     assert_eq!(
-                        still_failed(Some((at, reason)), at + elapsed).is_some(),
-                        elapsed < RETRY_AFTER_FAILURE,
+                        still_failed(Some((at, reason)), at + elapsed),
+                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::Offline),
                         "case {case}"
                     );
                 }
-                Err(Unavailable::NotPremium) => {
-                    assert!(slot.not_premium, "case {case}");
-                }
-                Ok(_) => unreachable!(),
             }
         });
     }

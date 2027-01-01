@@ -297,6 +297,7 @@ mod tests {
                     .builds
                     .get(build)
                     .map_or(0, |record| record.early_crashes);
+                let was_proven = trial.builds.get(build).is_some_and(|record| record.proven);
                 trial.launch(build, start);
                 let (verdict, reported) = trial.exited(crashed, end, |_| Some("\"e\"".into()));
                 assert_eq!(reported.as_deref(), Some(build), "case {case} step {step}");
@@ -311,14 +312,31 @@ mod tests {
                     assert_eq!(verdict, Verdict::Clean, "case {case} step {step}");
                 } else {
                     let rec = &trial.builds[build];
-                    assert!(
-                        rec.early_crashes >= prev_crashes && rec.early_crashes >= 1,
-                        "case {case} step {step}: crash count wrapped from {prev_crashes} to {}",
-                        rec.early_crashes
+                    let expected_crashes = prev_crashes.saturating_add(1);
+                    let limit = if was_proven {
+                        BAD_AFTER_PROVEN
+                    } else {
+                        BAD_AFTER
+                    };
+                    let should_be_bad = expected_crashes >= limit;
+                    assert_eq!(
+                        rec.early_crashes, expected_crashes,
+                        "case {case} step {step}: crash count mismatch from {prev_crashes}"
                     );
-                    if verdict == Verdict::Bad {
-                        assert!(trial.is_bad(build), "case {case} step {step}");
-                    }
+                    assert_eq!(
+                        verdict,
+                        if should_be_bad {
+                            Verdict::Bad
+                        } else {
+                            Verdict::EarlyCrash
+                        },
+                        "case {case} step {step}: crashes={expected_crashes} limit={limit}"
+                    );
+                    assert_eq!(
+                        trial.is_bad(build),
+                        was_bad || should_be_bad,
+                        "case {case} step {step}: bad flag mismatch"
+                    );
                 }
                 if was_bad {
                     assert!(

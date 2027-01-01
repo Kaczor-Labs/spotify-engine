@@ -1095,6 +1095,24 @@ mod tests {
                 })
                 .collect();
             let removals = removal_positions(&entries, &contents);
+            let expected: Vec<(i32, String)> = (0..contents.len())
+                .rev()
+                .filter(|&idx| {
+                    let track = &contents[idx];
+                    entries.iter().any(|entry| {
+                        entry["uri"].as_str() == Some(track.as_str())
+                            && match entry.get("positions") {
+                                None => true,
+                                Some(Value::Array(list)) => {
+                                    list.iter().any(|p| p.as_u64() == Some(idx as u64))
+                                }
+                                Some(_) => false,
+                            }
+                    })
+                })
+                .map(|idx| (idx as i32, contents[idx].clone()))
+                .collect();
+            assert_eq!(removals, expected, "case {case}: removals mismatch");
             for window in removals.windows(2) {
                 assert!(
                     window[0].0 > window[1].0,
