@@ -294,21 +294,53 @@ impl From<Unavailable> for SpotifyApiError {
     }
 }
 
+/// Why a failed connect backs off before trying again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackoffReason {
+    NoLogin,
+    Offline,
+}
+
+impl From<BackoffReason> for Unavailable {
+    fn from(reason: BackoffReason) -> Self {
+        match reason {
+            BackoffReason::NoLogin => Self::NoLogin,
+            BackoffReason::Offline => Self::Offline,
+        }
+    }
+}
+
 #[derive(Default)]
-struct Slot {
-    current: Option<Arc<SpotifySession>>,
+enum Slot {
+    #[default]
+    Empty,
+    Connected(Arc<SpotifySession>),
     /// When the last connect failed, and what to answer until the next one.
-    last_failure: Option<(Instant, Unavailable)>,
-    not_premium: bool,
+    Failed {
+        at: Instant,
+        reason: BackoffReason,
+    },
+    NotPremium,
 }
 
 impl Slot {
     /// Shuts the session down and forgets how the last connect went.
     async fn end(&mut self) {
-        if let Some(current) = self.current.take() {
+        if let Self::Connected(current) = std::mem::take(self) {
             retire(&current.session).await;
         }
-        *self = Self::default();
+    }
+
+    /// The answer of the last failed connect until the next one is due.
+    fn still_failed(&self, now: Instant) -> Option<Unavailable> {
+        match self {
+            Self::Failed { at, reason }
+                if now.saturating_duration_since(*at) < RETRY_AFTER_FAILURE =>
+            {
+                Some((*reason).into())
+            }
+            _ => None,
+        }
     }
 }
 
@@ -405,18 +437,21 @@ impl Sessions {
     /// The live session, connected from the cached login when there is none yet.
     pub async fn current(&self) -> Result<Arc<SpotifySession>, Unavailable> {
         let mut slot = self.slot.lock().await;
-        if let Some(session) = &slot.current {
-            if !session.session.is_invalid() {
+        match &*slot {
+            Slot::Connected(session) if !session.session.is_invalid() => {
                 return Ok(session.clone());
             }
-            info!("Spotify session ended; reconnecting");
-            slot.end().await;
-        }
-        if slot.not_premium {
-            return Err(Unavailable::NotPremium);
-        }
-        if let Some(reason) = still_failed(slot.last_failure, Instant::now()) {
-            return Err(reason);
+            Slot::Connected(_) => {
+                info!("Spotify session ended; reconnecting");
+                slot.end().await;
+            }
+            Slot::NotPremium => return Err(Unavailable::NotPremium),
+            Slot::Failed { .. } => {
+                if let Some(reason) = slot.still_failed(Instant::now()) {
+                    return Err(reason);
+                }
+            }
+            Slot::Empty => {}
         }
         let connected = self.connect(None).await;
         self.drop_refused_login(install(&mut slot, connected))
@@ -482,36 +517,45 @@ fn install(
     slot: &mut Slot,
     connected: Result<Connected>,
 ) -> Result<Arc<SpotifySession>, Unavailable> {
+    install_at(slot, connected, Instant::now())
+}
+
+fn install_at(
+    slot: &mut Slot,
+    connected: Result<Connected>,
+    now: Instant,
+) -> Result<Arc<SpotifySession>, Unavailable> {
     match connected {
         Ok(Connected::Session(session)) => {
-            slot.current = Some(session.clone());
-            slot.last_failure = None;
+            *slot = Slot::Connected(session.clone());
             Ok(session)
         }
-        Ok(Connected::NoLogin) => Err(Unavailable::NoLogin),
+        Ok(Connected::NoLogin) => {
+            *slot = Slot::Empty;
+            Err(Unavailable::NoLogin)
+        }
         // The file stays: it costs one connect per retry, and a wrong refusal
         // must not sign the user out for good.
         Ok(Connected::LoginRefused) => {
-            slot.last_failure = Some((Instant::now(), Unavailable::NoLogin));
+            *slot = Slot::Failed {
+                at: now,
+                reason: BackoffReason::NoLogin,
+            };
             Err(Unavailable::NoLogin)
         }
         Ok(Connected::NotPremium) => {
-            slot.not_premium = true;
+            *slot = Slot::NotPremium;
             Err(Unavailable::NotPremium)
         }
         Err(e) => {
             warn!("Spotify session failed to connect: {e:#}");
-            slot.last_failure = Some((Instant::now(), Unavailable::Offline));
+            *slot = Slot::Failed {
+                at: now,
+                reason: BackoffReason::Offline,
+            };
             Err(Unavailable::Offline)
         }
     }
-}
-
-/// The answer of the last failed connect until the next one is due.
-fn still_failed(last_failure: Option<(Instant, Unavailable)>, now: Instant) -> Option<Unavailable> {
-    last_failure
-        .filter(|(at, _)| now.duration_since(*at) < RETRY_AFTER_FAILURE)
-        .map(|(_, reason)| reason)
 }
 
 /// `Ok(None)` lets a Premium account through. No account type within
@@ -537,31 +581,36 @@ mod tests {
     #[test]
     fn a_recent_failure_blocks_a_new_connect() {
         let now = Instant::now();
-        let offline = Some((now, Unavailable::Offline));
-        assert_eq!(still_failed(None, now), None);
+        let empty = Slot::Empty;
+        let offline = Slot::Failed {
+            at: now,
+            reason: BackoffReason::Offline,
+        };
+        assert_eq!(empty.still_failed(now), None);
         assert_eq!(
-            still_failed(offline, now + Duration::from_secs(5)),
+            offline.still_failed(now + Duration::from_secs(5)),
             Some(Unavailable::Offline)
         );
-        assert_eq!(still_failed(offline, now + RETRY_AFTER_FAILURE), None);
+        assert_eq!(offline.still_failed(now + RETRY_AFTER_FAILURE), None);
     }
 
     #[test]
     fn a_login_spotify_refuses_reads_as_no_login_not_as_offline() {
         use librespot_core::Error;
+        let now = Instant::now();
         let connected = |error: Error| {
             let mut slot = Slot::default();
             let outcome = refused_login(&error).ok_or(error).map_err(Into::into);
-            let reason = install(&mut slot, outcome).err();
-            let later = still_failed(slot.last_failure, Instant::now());
+            let reason = install_at(&mut slot, outcome, now).err();
+            let later = slot.still_failed(now);
             (reason, later)
         };
         let refused = |why| Error::permission_denied(format!("Login failed with reason: {why}"));
         let no_login = Some(Unavailable::NoLogin);
         assert_eq!(connected(refused("Bad credentials")), (no_login, no_login));
         assert_eq!(
-            connected(refused("Premium account required")).0,
-            Some(Unavailable::NotPremium)
+            connected(refused("Premium account required")),
+            (Some(Unavailable::NotPremium), None)
         );
         let offline = Some(Unavailable::Offline);
         for passing in [
@@ -641,7 +690,13 @@ mod tests {
         let mut slot = Slot::default();
         let result = install(&mut slot, connected);
         assert_eq!(result.err(), Some(Unavailable::Offline));
-        assert!(!slot.not_premium);
+        assert!(matches!(
+            slot,
+            Slot::Failed {
+                reason: BackoffReason::Offline,
+                ..
+            }
+        ));
         assert_eq!(stored(), Some(new), "a late account type");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -699,22 +754,41 @@ mod tests {
             install(&mut slot, Err(anyhow!("network down"))).err(),
             Some(Unavailable::Offline)
         );
-        assert!(slot.last_failure.is_some());
-        assert!(slot.current.is_none());
+        assert!(matches!(
+            slot,
+            Slot::Failed {
+                reason: BackoffReason::Offline,
+                ..
+            }
+        ));
     }
 
     #[test]
-    fn a_non_premium_account_is_remembered() {
+    fn a_non_premium_account_is_remembered_and_replaced_by_later_installs() {
         let mut slot = Slot::default();
         assert_eq!(
             install(&mut slot, Ok(Connected::NotPremium)).err(),
             Some(Unavailable::NotPremium)
         );
-        assert!(slot.not_premium);
+        assert!(matches!(slot, Slot::NotPremium));
         assert_eq!(
             install(&mut slot, Ok(Connected::NoLogin)).err(),
             Some(Unavailable::NoLogin)
         );
+        assert!(
+            matches!(slot, Slot::Empty),
+            "install must not leave stale NotPremium"
+        );
+    }
+
+    #[tokio::test]
+    async fn installing_a_session_overwrites_not_premium_and_backoff() {
+        let mut slot = Slot::NotPremium;
+        let session = Arc::new(SpotifySession::unconnected());
+        let installed = install(&mut slot, Ok(Connected::Session(session))).unwrap();
+        assert!(matches!(slot, Slot::Connected(_)));
+        assert_eq!(slot.still_failed(Instant::now()), None);
+        drop(installed);
     }
 
     #[tokio::test]
@@ -907,57 +981,91 @@ mod tests {
             }
             assert!(account_check(None).is_err(), "case {case}");
 
-            // `install` + `still_failed` transitions for each distinct outcome.
+            // `install_at` + `still_failed` transitions across arbitrary sequences:
+            // every outcome completely replaces the prior slot state.
             let mut slot = Slot::default();
-            let kind = rng.random_range(0..4);
-            let outcome = match kind {
-                0 => Ok(Connected::NoLogin),
-                1 => Ok(Connected::LoginRefused),
-                2 => Ok(Connected::NotPremium),
-                _ => Err(anyhow!("network error")),
-            };
-            let result = install(&mut slot, outcome);
-            match kind {
-                0 => {
-                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
-                    assert!(!slot.not_premium, "case {case}");
-                    assert!(
-                        slot.last_failure.is_none(),
-                        "case {case}: NoLogin must not set backoff"
-                    );
-                }
-                1 => {
-                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
-                    assert!(!slot.not_premium, "case {case}");
-                    let (at, reason) = slot
-                        .last_failure
-                        .expect("LoginRefused must record a retry backoff");
-                    assert_eq!(reason, Unavailable::NoLogin, "case {case}");
-                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
-                    assert_eq!(
-                        still_failed(Some((at, reason)), at + elapsed),
-                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::NoLogin),
-                        "case {case}"
-                    );
-                }
-                2 => {
-                    assert!(
-                        matches!(result, Err(Unavailable::NotPremium)),
-                        "case {case}"
-                    );
-                    assert!(slot.not_premium, "case {case}");
-                }
-                _ => {
-                    assert!(matches!(result, Err(Unavailable::Offline)), "case {case}");
-                    assert!(!slot.not_premium, "case {case}");
-                    let (at, reason) = slot.last_failure.expect("offline must record failure");
-                    assert_eq!(reason, Unavailable::Offline, "case {case}");
-                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
-                    assert_eq!(
-                        still_failed(Some((at, reason)), at + elapsed),
-                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::Offline),
-                        "case {case}"
-                    );
+            let base = Instant::now();
+            for step in 0u64..8 {
+                let now = base + Duration::from_secs(step * 40);
+                let kind = rng.random_range(0..4);
+                let outcome = match kind {
+                    0 => Ok(Connected::NoLogin),
+                    1 => Ok(Connected::LoginRefused),
+                    2 => Ok(Connected::NotPremium),
+                    _ => Err(anyhow!("network error")),
+                };
+                let result = install_at(&mut slot, outcome, now);
+                let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                match kind {
+                    0 => {
+                        assert!(
+                            matches!(result, Err(Unavailable::NoLogin)),
+                            "case {case} step {step}"
+                        );
+                        assert!(
+                            matches!(slot, Slot::Empty),
+                            "case {case} step {step}: NoLogin must leave slot Empty"
+                        );
+                        assert_eq!(
+                            slot.still_failed(now + elapsed),
+                            None,
+                            "case {case} step {step}: NoLogin must not set backoff"
+                        );
+                    }
+                    1 => {
+                        assert!(
+                            matches!(result, Err(Unavailable::NoLogin)),
+                            "case {case} step {step}"
+                        );
+                        assert!(
+                            matches!(
+                                slot,
+                                Slot::Failed {
+                                    reason: BackoffReason::NoLogin,
+                                    ..
+                                }
+                            ),
+                            "case {case} step {step}"
+                        );
+                        assert_eq!(
+                            slot.still_failed(now + elapsed),
+                            (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::NoLogin),
+                            "case {case} step {step}"
+                        );
+                    }
+                    2 => {
+                        assert!(
+                            matches!(result, Err(Unavailable::NotPremium)),
+                            "case {case} step {step}"
+                        );
+                        assert!(matches!(slot, Slot::NotPremium), "case {case} step {step}");
+                        assert_eq!(
+                            slot.still_failed(now + elapsed),
+                            None,
+                            "case {case} step {step}"
+                        );
+                    }
+                    _ => {
+                        assert!(
+                            matches!(result, Err(Unavailable::Offline)),
+                            "case {case} step {step}"
+                        );
+                        assert!(
+                            matches!(
+                                slot,
+                                Slot::Failed {
+                                    reason: BackoffReason::Offline,
+                                    ..
+                                }
+                            ),
+                            "case {case} step {step}"
+                        );
+                        assert_eq!(
+                            slot.still_failed(now + elapsed),
+                            (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::Offline),
+                            "case {case} step {step}"
+                        );
+                    }
                 }
             }
         });
