@@ -979,4 +979,46 @@ mod tests {
         assert_eq!(piped, "secret-api-key\n");
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn prop_freshness_and_days_left_never_wrap_and_stay_monotonic() {
+        use crate::prop;
+
+        let rank = |f| match f {
+            Freshness::Fresh => 2u8,
+            Freshness::RenewalDue => 1,
+            Freshness::Expired => 0,
+        };
+        prop::check("soloist_freshness", |rng, case| {
+            let built_at = prop::edge_u64(rng);
+            let now = prop::edge_u64(rng);
+            let exact = i128::from(built_at) + i128::from(BUILD_LIFETIME_SECS) - i128::from(now);
+            let expected_freshness = if exact <= 0 {
+                Freshness::Expired
+            } else if exact <= i128::from(RENEW_WINDOW_SECS) {
+                Freshness::RenewalDue
+            } else {
+                Freshness::Fresh
+            };
+            assert_eq!(
+                freshness(built_at, now),
+                expected_freshness,
+                "case {case}: built_at={built_at} now={now}"
+            );
+            assert_eq!(
+                freshness(built_at, built_at),
+                Freshness::Fresh,
+                "case {case}: a build at its own build time must be fresh"
+            );
+            let later = now.max(prop::edge_u64(rng));
+            assert!(
+                rank(freshness(built_at, later)) <= rank(freshness(built_at, now)),
+                "case {case}: freshness increased from {now} to {later}"
+            );
+            assert!(
+                days_left(built_at, later) <= days_left(built_at, now),
+                "case {case}: days_left increased from {now} to {later}"
+            );
+        });
+    }
 }

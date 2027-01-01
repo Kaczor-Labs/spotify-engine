@@ -369,4 +369,117 @@ mod tests {
         assert_eq!(user.display_name.as_deref(), Some("jay"));
         assert_eq!(user.country, Some(rspotify_model::Country::Netherlands));
     }
+
+    #[test]
+    fn prop_route_never_matches_empty_segments_or_empty_ids() {
+        use crate::prop;
+        use rand::Rng;
+
+        const METHODS: &[Method] = &[
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+        ];
+        const PARTS: &[&str] = &[
+            "",
+            "me",
+            "player",
+            "tracks",
+            "albums",
+            "artists",
+            "shows",
+            "episodes",
+            "playlists",
+            "items",
+            "top-tracks",
+            "related-artists",
+            "library",
+            "abc",
+        ];
+        const ID_TEMPLATES: &[(Method, &str, &str)] = &[
+            (Method::GET, "albums", "tracks"),
+            (Method::GET, "artists", "top-tracks"),
+            (Method::GET, "artists", "related-artists"),
+            (Method::GET, "artists", "albums"),
+            (Method::GET, "shows", "episodes"),
+            (Method::GET, "playlists", "items"),
+            (Method::POST, "playlists", "items"),
+            (Method::DELETE, "playlists", "tracks"),
+            (Method::PUT, "playlists", "items"),
+        ];
+        prop::check("route_empty_segments", |rng, case| {
+            // Real route templates with an empty middle id segment must be rejected,
+            // while the same templates with a non-empty id must parse.
+            let (tpl_method, prefix, suffix) = prop::pick(rng, ID_TEMPLATES);
+            let empty_id_path = format!("/{prefix}//{suffix}");
+            assert_eq!(
+                Route::parse(tpl_method, &empty_id_path),
+                None,
+                "case {case}: {tpl_method} {empty_id_path:?} must be rejected"
+            );
+            let valid_id = prop::spotify_id(rng, 12);
+            let valid_path = format!("/{prefix}/{valid_id}/{suffix}");
+            assert!(
+                Route::parse(tpl_method, &valid_path).is_some(),
+                "case {case}: {tpl_method} {valid_path:?} must parse"
+            );
+
+            let method = prop::pick(rng, METHODS);
+            let count = rng.random_range(1..=5);
+            let segments: Vec<&str> = (0..count).map(|_| *prop::pick(rng, PARTS)).collect();
+            let path = format!("/{}", segments.join("/"));
+            let trimmed = path.trim_matches('/');
+            let has_empty = trimmed.is_empty() || trimmed.split('/').any(str::is_empty);
+            let parsed = Route::parse(method, &path);
+            if has_empty {
+                assert_eq!(parsed, None, "case {case}: {method} {path:?}");
+            }
+            if let Some(
+                Route::Track(id)
+                | Route::Album(id)
+                | Route::AlbumTracks(id)
+                | Route::Artist(id)
+                | Route::ArtistTopTracks(id)
+                | Route::RelatedArtists(id)
+                | Route::ArtistAlbums(id)
+                | Route::Show(id)
+                | Route::ShowEpisodes(id)
+                | Route::Episode(id)
+                | Route::Playlist(id)
+                | Route::PlaylistItems(id)
+                | Route::AddPlaylistItems(id)
+                | Route::RemovePlaylistItems(id)
+                | Route::ReorderPlaylistItems(id),
+            ) = parsed
+            {
+                assert!(!id.is_empty() && !id.contains('/'), "case {case}: {id:?}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn prop_token_refusal_remaps_only_401_to_503() {
+        use crate::prop;
+        use rand::Rng;
+
+        let session = SpotifySession::unconnected();
+        prop::check("token_refusal_status", |rng, case| {
+            let code = rng.random_range(400u16..=599);
+            let Ok(status) = StatusCode::from_u16(code) else {
+                return;
+            };
+            let mapped = token_refusal(&session, api_error(status, "err"))
+                .downcast::<SpotifyApiError>()
+                .unwrap()
+                .status;
+            let expected = if status == StatusCode::UNAUTHORIZED {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                status
+            };
+            assert_eq!(mapped, expected, "case {case}: status={status}");
+        });
+    }
 }

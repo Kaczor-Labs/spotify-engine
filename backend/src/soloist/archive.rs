@@ -311,4 +311,41 @@ pub mod tests {
         assert!(extract(&b"not a gzip stream"[..], &root, 1024).is_err());
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn prop_inside_rejects_every_path_that_escapes_the_destination() {
+        use crate::prop;
+        use rand::Rng;
+
+        const PARTS: &[&str] = &["", ".", "..", "soloist", "bin", "sub", "a..b", ".hidden"];
+        prop::check("archive_inside", |rng, case| {
+            let leading_slash = rng.random_bool(0.3);
+            let count = rng.random_range(1..=6);
+            let parts: Vec<&str> = (0..count).map(|_| *prop::pick(rng, PARTS)).collect();
+            let raw = format!(
+                "{}{}",
+                if leading_slash { "/" } else { "" },
+                parts.join("/")
+            );
+            let path = Path::new(&raw);
+            let escapes = raw.starts_with('/') || parts.contains(&"..");
+            match inside(path) {
+                Ok(Some(relative)) => {
+                    assert!(!escapes, "case {case}: accepted escaping path {raw:?}");
+                    assert!(
+                        relative
+                            .components()
+                            .all(|c| matches!(c, Component::Normal(_))),
+                        "case {case}: non-normal component in {relative:?}"
+                    );
+                }
+                Ok(None) => {
+                    assert!(!escapes, "case {case}: accepted escaping path {raw:?}");
+                }
+                Err(_) => {
+                    assert!(escapes, "case {case}: rejected safe path {raw:?}");
+                }
+            }
+        });
+    }
 }

@@ -840,4 +840,126 @@ mod tests {
             assert!(valid_device_name(refused).is_err(), "{refused:?}");
         }
     }
+
+    #[test]
+    fn prop_valid_device_name_enforces_byte_limit_and_no_controls() {
+        use crate::prop;
+        use rand::Rng;
+
+        const CLEAN_UTF8: &[char] = &['a', 'Z', '0', ' ', '-', '_', 'ą', 'ł', 'ż', '🎵'];
+        prop::check("session_device_name", |rng, case| {
+            // Half the cases have NO control characters and include multi-byte UTF-8
+            // strings with <= 64 chars but > 64 bytes, so a char-count bug is caught.
+            let raw = match rng.random_range(0..3) {
+                0 => prop::string_from(rng, CLEAN_UTF8, 70),
+                1 => {
+                    let count = rng.random_range(17..=64);
+                    let ch = *prop::pick(rng, &['ą', 'ł', 'ż', '🎵']);
+                    ch.to_string().repeat(count)
+                }
+                _ => prop::hostile_string(rng, 80),
+            };
+            let trimmed = raw.trim();
+            let expected_ok = !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && !trimmed.chars().any(char::is_control);
+            match valid_device_name(&raw) {
+                Ok(name) => {
+                    assert!(expected_ok, "case {case}: accepted {raw:?}");
+                    assert_eq!(name, trimmed, "case {case}");
+                    assert!(name.len() <= 64, "case {case}");
+                }
+                Err(_) => {
+                    assert!(!expected_ok, "case {case}: rejected {raw:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prop_slot_backoff_and_account_check_invariants() {
+        use crate::prop;
+        use rand::Rng;
+
+        const ACCOUNT_TYPES: &[&str] = &[
+            "premium", "Premium", "PREMIUM", "premium ", "free", "open", "",
+        ];
+        prop::check("session_slot_and_account", |rng, case| {
+            // `account_check`: only exact "premium" passes; missing product info is a
+            // transient error (never NotPremium); anything else is NotPremium.
+            assert!(
+                matches!(account_check(Some("premium")), Ok(None)),
+                "case {case}: exact premium must pass"
+            );
+            let raw_type = if rng.random_bool(0.5) {
+                (*prop::pick(rng, ACCOUNT_TYPES)).to_string()
+            } else {
+                prop::hostile_string(rng, 12)
+            };
+            let checked = account_check(Some(&raw_type));
+            if raw_type == "premium" {
+                assert!(matches!(checked, Ok(None)), "case {case}");
+            } else {
+                assert!(
+                    matches!(checked, Ok(Some(Connected::NotPremium))),
+                    "case {case}: {raw_type:?}"
+                );
+            }
+            assert!(account_check(None).is_err(), "case {case}");
+
+            // `install` + `still_failed` transitions for each distinct outcome.
+            let mut slot = Slot::default();
+            let kind = rng.random_range(0..4);
+            let outcome = match kind {
+                0 => Ok(Connected::NoLogin),
+                1 => Ok(Connected::LoginRefused),
+                2 => Ok(Connected::NotPremium),
+                _ => Err(anyhow!("network error")),
+            };
+            let result = install(&mut slot, outcome);
+            match kind {
+                0 => {
+                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
+                    assert!(!slot.not_premium, "case {case}");
+                    assert!(
+                        slot.last_failure.is_none(),
+                        "case {case}: NoLogin must not set backoff"
+                    );
+                }
+                1 => {
+                    assert!(matches!(result, Err(Unavailable::NoLogin)), "case {case}");
+                    assert!(!slot.not_premium, "case {case}");
+                    let (at, reason) = slot
+                        .last_failure
+                        .expect("LoginRefused must record a retry backoff");
+                    assert_eq!(reason, Unavailable::NoLogin, "case {case}");
+                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                    assert_eq!(
+                        still_failed(Some((at, reason)), at + elapsed),
+                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::NoLogin),
+                        "case {case}"
+                    );
+                }
+                2 => {
+                    assert!(
+                        matches!(result, Err(Unavailable::NotPremium)),
+                        "case {case}"
+                    );
+                    assert!(slot.not_premium, "case {case}");
+                }
+                _ => {
+                    assert!(matches!(result, Err(Unavailable::Offline)), "case {case}");
+                    assert!(!slot.not_premium, "case {case}");
+                    let (at, reason) = slot.last_failure.expect("offline must record failure");
+                    assert_eq!(reason, Unavailable::Offline, "case {case}");
+                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                    assert_eq!(
+                        still_failed(Some((at, reason)), at + elapsed),
+                        (elapsed < RETRY_AFTER_FAILURE).then_some(Unavailable::Offline),
+                        "case {case}"
+                    );
+                }
+            }
+        });
+    }
 }

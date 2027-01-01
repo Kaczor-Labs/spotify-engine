@@ -2,6 +2,8 @@
 mod mpris;
 mod platform;
 mod private;
+#[cfg(test)]
+mod prop;
 mod soloist;
 mod spotify;
 mod uri;

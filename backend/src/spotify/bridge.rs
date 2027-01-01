@@ -773,4 +773,72 @@ mod tests {
         );
         in_flight.abort_all().await;
     }
+
+    #[test]
+    fn prop_route_input_rejects_foreign_origins_with_400() {
+        use crate::prop;
+
+        const SCHEMES: &[&str] = &["http", "https", "ftp", "file", "ws"];
+        const HOSTS: &[&str] = &[
+            "api.spotify.com",
+            "evil.example",
+            "api.spotify.com.evil",
+            "127.0.0.1",
+            "accounts.spotify.com",
+        ];
+        const AUTH: &[&str] = &["", "user@", "user:pass@"];
+        const PORTS: &[&str] = &["", ":443", ":8080"];
+        const PATHS: &[&str] = &["/v1/me", "/v1/tracks/1", "/v2/me", "/me", "/v1"];
+
+        prop::check("bridge_route_input", |rng, case| {
+            let scheme = *prop::pick(rng, SCHEMES);
+            let auth = *prop::pick(rng, AUTH);
+            let host = *prop::pick(rng, HOSTS);
+            let port = *prop::pick(rng, PORTS);
+            let path = *prop::pick(rng, PATHS);
+            let full = format!("{scheme}://{auth}{host}{port}{path}");
+            let valid = scheme == "https"
+                && auth.is_empty()
+                && host == "api.spotify.com"
+                && port != ":8080"
+                && path.starts_with("/v1/");
+            match route_input(&full, &Value::Null) {
+                Ok((route, _)) => {
+                    assert!(valid, "case {case}: unexpectedly accepted {full:?}");
+                    assert!(route.starts_with('/'), "case {case}: {route:?}");
+                }
+                Err(error) => {
+                    assert!(!valid, "case {case}: unexpectedly rejected {full:?}");
+                    let status = error.downcast_ref::<SpotifyApiError>().map(|e| e.status);
+                    assert_eq!(
+                        status,
+                        Some(StatusCode::BAD_REQUEST),
+                        "case {case}: invalid path must be 400, not 503"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prop_parse_preserves_id_for_unknown_command_and_uses_0_otherwise() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("bridge_parse", |rng, case| {
+            let id: u64 = rng.random();
+            let unknown = format!("unknown_{}", prop::spotify_id(rng, 10));
+            let line = serde_json::to_vec(&json!({"id": id, "command": unknown})).unwrap();
+            assert_eq!(parse(Some(&line)).err().map(|(got, _)| got), Some(id));
+
+            let malformed = prop::hostile_string(rng, 32);
+            if serde_json::from_str::<Value>(&malformed).is_err() {
+                assert_eq!(
+                    parse(Some(malformed.as_bytes())).err().map(|(got, _)| got),
+                    Some(0),
+                    "case {case}"
+                );
+            }
+        });
+    }
 }

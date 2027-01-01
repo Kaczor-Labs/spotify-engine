@@ -67,4 +67,39 @@ mod tests {
             assert_eq!(Uri::parse(refused), None, "{refused:?}");
         }
     }
+
+    #[test]
+    fn prop_uri_parse_roundtrips_and_requires_non_empty_parts() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("uri_parse", |rng, case| {
+            let kind = prop::string_from(rng, &['a', 't', 'p', '0', '-', '_'], 12);
+            let id = prop::hostile_string(rng, 24);
+            let candidate = format!("spotify:{kind}:{id}");
+            let parsed = Uri::parse(&candidate);
+            if kind.is_empty() || id.is_empty() {
+                assert_eq!(parsed, None, "case {case}: {candidate:?}");
+            } else {
+                let uri = parsed.expect("non-empty kind and id must parse");
+                assert_eq!(uri.kind, kind, "case {case}");
+                assert_eq!(uri.id, id, "case {case}");
+                assert_eq!(uri.to_string(), candidate, "case {case}");
+            }
+
+            let raw = prop::hostile_string(rng, 32);
+            if let Some(uri) = Uri::parse(&raw) {
+                assert!(!uri.kind.is_empty() && !uri.id.is_empty(), "case {case}");
+                assert!(!uri.kind.contains(':'), "case {case}");
+                assert_eq!(uri.to_string(), raw, "case {case}");
+            }
+            if rng.random_bool(0.5) {
+                let prefix = prop::pick(rng, &["", " ", "Spotify:", "spotify", "https://"]);
+                let bad = format!("{prefix}{kind}:{id}");
+                if !bad.starts_with("spotify:") {
+                    assert_eq!(Uri::parse(&bad), None, "case {case}: {bad:?}");
+                }
+            }
+        });
+    }
 }

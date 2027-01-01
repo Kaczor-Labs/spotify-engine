@@ -584,4 +584,99 @@ mod tests {
         assert_eq!(playlist.name, "Best Of Bonobo");
         assert_eq!(playlist.owner.display_name.as_deref(), Some("Bonobo"));
     }
+
+    #[tokio::test]
+    async fn prop_rotate_advances_only_on_retired_hash_errors() {
+        use crate::prop;
+        use rand::Rng;
+
+        #[derive(Clone, Copy)]
+        enum Reply {
+            Ok,
+            Retired412,
+            RetiredGraphQl,
+            OtherGraphQl,
+            OtherStatus(u16),
+        }
+
+        prop::check_async("search_rotate", 64, async |rng, case| {
+            let count = rng.random_range(1..=6);
+            let hashes: Vec<String> = (0..count).map(|i| format!("{i:064x}")).collect();
+            let start = rng.random_range(0..count);
+            let replies: Vec<Reply> = (0..count)
+                .map(|_| match rng.random_range(0..5) {
+                    0 => Reply::Ok,
+                    1 => Reply::Retired412,
+                    2 => Reply::RetiredGraphQl,
+                    3 => Reply::OtherGraphQl,
+                    _ => Reply::OtherStatus(*prop::pick(rng, &[400, 403, 429, 500, 503])),
+                })
+                .collect();
+
+            let mut visited = Vec::new();
+            let result = rotate(&hashes, start, |hash| {
+                let idx = hashes.iter().position(|h| h == &hash).unwrap();
+                visited.push(idx);
+                let reply = replies[idx];
+                async move {
+                    match reply {
+                        Reply::Ok => Ok(json!({ "data": { "searchV2": { "ok": idx } } })),
+                        Reply::Retired412 => Err(refusal(StatusCode::PRECONDITION_FAILED)),
+                        Reply::RetiredGraphQl => {
+                            Ok(json!({ "errors": [{ "message": "PersistedQueryNotFound" }] }))
+                        }
+                        Reply::OtherGraphQl => {
+                            Ok(json!({ "errors": [{ "message": "InternalError" }] }))
+                        }
+                        Reply::OtherStatus(code) => {
+                            Err(refusal(StatusCode::from_u16(code).unwrap()))
+                        }
+                    }
+                }
+            })
+            .await;
+
+            // Find the first non-retired outcome in cyclic order from `start`.
+            let first_stop =
+                (0..count).find_map(|step| {
+                    let idx = (start + step) % count;
+                    (!matches!(replies[idx], Reply::Retired412 | Reply::RetiredGraphQl))
+                        .then_some((step, idx, replies[idx]))
+                });
+            match first_stop {
+                Some((step, idx, Reply::Ok)) => {
+                    let (got_idx, value) = result.expect("should succeed on first Ok");
+                    assert_eq!(got_idx, idx, "case {case}");
+                    assert_eq!(value["ok"], idx, "case {case}");
+                    assert_eq!(visited.len(), step + 1, "case {case}");
+                }
+                Some((step, _, Reply::OtherGraphQl)) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        err.downcast_ref::<SpotifyApiError>().map(|e| e.status),
+                        Some(StatusCode::SERVICE_UNAVAILABLE),
+                        "case {case}"
+                    );
+                    assert_eq!(visited.len(), step + 1, "case {case}");
+                }
+                Some((step, _, Reply::OtherStatus(code))) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        err.downcast_ref::<SpotifyApiError>()
+                            .map(|e| e.status.as_u16()),
+                        Some(code),
+                        "case {case}"
+                    );
+                    assert_eq!(visited.len(), step + 1, "case {case}");
+                }
+                None => {
+                    let err = result.unwrap_err();
+                    assert!(err.to_string().contains("retired"), "case {case}: {err}");
+                    assert_eq!(visited.len(), count, "case {case}");
+                }
+                _ => unreachable!(),
+            }
+        })
+        .await;
+    }
 }
