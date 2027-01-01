@@ -15,7 +15,7 @@ engine session [--idle-timeout <secs>] [--hashes-file <path>] [--device-name <na
 | `--device-name <name>` | `SPOTIFY_ENGINE_DEVICE_NAME` | `Spotify Engine` | Device name reported to Spotify (1–64 bytes, no control characters). |
 | `--state-dir <dir>` | `SPOTIFY_ENGINE_STATE_DIR` | `$XDG_STATE_HOME/spotify-engine` (fallback `~/.local/state/spotify-engine`) | Private (`0700`) per-device login directory. Pair each machine once; do not copy between machines. |
 
-Exits `0` when stdin closes, on `SIGTERM`, `SIGINT`, or `SIGHUP`, or when `--idle-timeout` elapses with no requests in flight.
+Exits `0` when stdin closes, on `SIGTERM`, `SIGINT`, or `SIGHUP`, or when `--idle-timeout` elapses with no requests in flight. Closing stdin aborts any requests still running, so keep stdin open until their responses arrive.
 
 ## Protocol
 

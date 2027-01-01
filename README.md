@@ -27,10 +27,10 @@ This builds `backend/target/release/omarchy-spotify-backend`.
 - `mpris` — publish a running Soloist on the Linux session D-Bus as an MPRIS2 player ([docs/mpris.md](docs/mpris.md)).
 - `version`, `--licenses`, `<command> --help` — print version, third-party notices, or flags.
 
-Example (`session` login check):
+Example (`session` login check, run from the repo root; keep stdin open until the response arrives, because closing stdin aborts in-flight requests):
 
 ```bash
-printf '{"id":1,"command":"status"}\n' | ./backend/target/release/omarchy-spotify-backend session
+(printf '{"id":1,"command":"status"}\n'; sleep 5) | ./backend/target/release/omarchy-spotify-backend session
 # {"data":{"logged_in":false},"error":"","id":1,"status":200,"type":"response"}
 ```
 
@@ -50,6 +50,8 @@ cargo test --locked
 ```
 
 Tests require no network and no Spotify account (MPRIS tests run on Linux; code-signature tests on macOS). CI runs these checks plus `cargo build --release --locked` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+A change to `backend/Cargo.lock` is a dependency change and needs its own review.
 
 ## Links
 
