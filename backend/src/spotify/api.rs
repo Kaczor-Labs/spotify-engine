@@ -167,4 +167,40 @@ mod tests {
         let far = paging("18446744073709551615", "100");
         assert!(far.window(&[1, 2, 3]).is_empty());
     }
+
+    #[test]
+    fn prop_paging_always_clamps_limit_and_stays_in_slice_bounds() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("api_paging", |rng, case| {
+            let default_limit = rng.random_range(1..=MAX_PAGE_SIZE);
+            let num_or_junk = |rng: &mut rand::rngs::StdRng| -> String {
+                match rng.random_range(0..4) {
+                    0 => prop::edge_u64(rng).to_string(),
+                    1 => prop::edge_i64(rng).to_string(),
+                    2 => prop::edge_f64(rng).to_string(),
+                    _ => prop::hostile_string(rng, 16),
+                }
+            };
+            let offset_str = num_or_junk(rng);
+            let limit_str = num_or_junk(rng);
+            let query = pairs(&[("offset", &offset_str), ("limit", &limit_str)]);
+            let paging = Query::new(&query).paging(default_limit);
+
+            assert!(
+                (1..=MAX_PAGE_SIZE).contains(&paging.limit),
+                "case {case}: limit={} out of bounds for {limit_str:?}",
+                paging.limit
+            );
+            let len = rng.random_range(0..=150);
+            let items: Vec<usize> = (0..len).collect();
+            let window = paging.window(&items);
+            let expected_len = len.saturating_sub(paging.offset).min(paging.limit);
+            assert_eq!(window.len(), expected_len, "case {case}");
+            if let Some(&first) = window.first() {
+                assert_eq!(first, paging.offset, "case {case}");
+            }
+        });
+    }
 }

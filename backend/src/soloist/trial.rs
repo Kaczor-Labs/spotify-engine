@@ -246,4 +246,87 @@ mod tests {
         let text = serde_json::to_string(&trial).unwrap();
         assert_eq!(serde_json::from_str::<Trial>(&text).unwrap(), trial);
     }
+
+    #[test]
+    fn prop_trial_crash_counters_never_wrap_and_invariants_hold() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("soloist_trial_sm", |rng, case| {
+            let mut trial = Trial::default();
+            // Seed one build at u32::MAX crashes to prove saturating arithmetic.
+            if rng.random_bool(0.3) {
+                trial.builds.insert(
+                    "edge".into(),
+                    BuildRecord {
+                        early_crashes: u32::MAX,
+                        proven: rng.random_bool(0.5),
+                        bad_at: None,
+                        etag: None,
+                    },
+                );
+            }
+            let builds = ["a", "b", "edge"];
+            for step in 0..16 {
+                if rng.random_bool(0.2) {
+                    // Exited without launch must be ignored and leave builds intact.
+                    if trial.launched_build.is_none() {
+                        let before = trial.builds.clone();
+                        let now = prop::edge_u64(rng);
+                        assert_eq!(
+                            trial.exited(rng.random_bool(0.5), now, |_| None),
+                            (Verdict::Ignored, None),
+                            "case {case} step {step}"
+                        );
+                        assert_eq!(trial.builds, before, "case {case} step {step}");
+                    }
+                    continue;
+                }
+                let build = *prop::pick(rng, &builds);
+                let was_bad = trial.is_bad(build);
+                let start = prop::edge_u64(rng);
+                let delta = prop::edge_u64(rng);
+                let end = if rng.random_bool(0.15) {
+                    // Clock moved backwards.
+                    start.saturating_sub(delta)
+                } else {
+                    start.saturating_add(delta)
+                };
+                let crashed = rng.random_bool(0.6);
+                let prev_crashes = trial
+                    .builds
+                    .get(build)
+                    .map_or(0, |record| record.early_crashes);
+                trial.launch(build, start);
+                let (verdict, reported) = trial.exited(crashed, end, |_| Some("\"e\"".into()));
+                assert_eq!(reported.as_deref(), Some(build), "case {case} step {step}");
+                assert_eq!(trial.launched_build, None, "case {case} step {step}");
+                assert_eq!(trial.launched_at, None, "case {case} step {step}");
+
+                if end.saturating_sub(start) >= EARLY_EXIT_SECS {
+                    assert_eq!(verdict, Verdict::Proven, "case {case} step {step}");
+                    let rec = &trial.builds[build];
+                    assert!(rec.proven && rec.early_crashes == 0, "case {case}");
+                } else if !crashed {
+                    assert_eq!(verdict, Verdict::Clean, "case {case} step {step}");
+                } else {
+                    let rec = &trial.builds[build];
+                    assert!(
+                        rec.early_crashes >= prev_crashes && rec.early_crashes >= 1,
+                        "case {case} step {step}: crash count wrapped from {prev_crashes} to {}",
+                        rec.early_crashes
+                    );
+                    if verdict == Verdict::Bad {
+                        assert!(trial.is_bad(build), "case {case} step {step}");
+                    }
+                }
+                if was_bad {
+                    assert!(
+                        trial.is_bad(build),
+                        "case {case} step {step}: bad mark must stick"
+                    );
+                }
+            }
+        });
+    }
 }

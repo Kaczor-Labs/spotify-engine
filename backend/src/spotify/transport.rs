@@ -512,4 +512,42 @@ mod tests {
         let error = decode::<PageResponse>(garbage).unwrap_err();
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn prop_http_status_roundtrips_and_only_500_502_503_504_retry() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check_async("transport_status_and_retry", 64, async |rng, case| {
+            let code = rng.random_range(400u16..=599);
+            let Ok(status) = StatusCode::from_u16(code) else {
+                return;
+            };
+            let err_native = status_error(status);
+            assert_eq!(
+                SpotifyApiError::from(err_native).status,
+                status,
+                "case {case}: native status lost"
+            );
+            let err_librespot: Error = HttpClientError::StatusCode(status).into();
+            assert_eq!(
+                SpotifyApiError::from(err_librespot).status,
+                status,
+                "case {case}: librespot status lost"
+            );
+            let mut calls = 0usize;
+            let _ = retry_read(|| {
+                calls += 1;
+                async move { Err::<(), _>(status_error(status)) }
+            })
+            .await;
+            let expected_calls = if matches!(code, 500 | 502 | 503 | 504) {
+                3
+            } else {
+                1
+            };
+            assert_eq!(calls, expected_calls, "case {case}: code={code}");
+        })
+        .await;
+    }
 }

@@ -369,4 +369,90 @@ mod tests {
         assert_eq!(user.display_name.as_deref(), Some("jay"));
         assert_eq!(user.country, Some(rspotify_model::Country::Netherlands));
     }
+
+    #[test]
+    fn prop_route_never_matches_empty_segments_or_empty_ids() {
+        use crate::prop;
+        use rand::Rng;
+
+        const METHODS: &[Method] = &[
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+        ];
+        const PARTS: &[&str] = &[
+            "",
+            "me",
+            "player",
+            "tracks",
+            "albums",
+            "artists",
+            "shows",
+            "episodes",
+            "playlists",
+            "items",
+            "top-tracks",
+            "related-artists",
+            "library",
+            "abc",
+        ];
+        prop::check("route_empty_segments", |rng, case| {
+            let method = prop::pick(rng, METHODS);
+            let count = rng.random_range(1..=5);
+            let segments: Vec<&str> = (0..count).map(|_| *prop::pick(rng, PARTS)).collect();
+            let path = format!("/{}", segments.join("/"));
+            let trimmed = path.trim_matches('/');
+            let has_empty = trimmed.is_empty() || trimmed.split('/').any(str::is_empty);
+            let parsed = Route::parse(method, &path);
+            if has_empty {
+                assert_eq!(parsed, None, "case {case}: {method} {path:?}");
+            }
+            if let Some(
+                Route::Track(id)
+                | Route::Album(id)
+                | Route::AlbumTracks(id)
+                | Route::Artist(id)
+                | Route::ArtistTopTracks(id)
+                | Route::RelatedArtists(id)
+                | Route::ArtistAlbums(id)
+                | Route::Show(id)
+                | Route::ShowEpisodes(id)
+                | Route::Episode(id)
+                | Route::Playlist(id)
+                | Route::PlaylistItems(id)
+                | Route::AddPlaylistItems(id)
+                | Route::RemovePlaylistItems(id)
+                | Route::ReorderPlaylistItems(id),
+            ) = parsed
+            {
+                assert!(!id.is_empty() && !id.contains('/'), "case {case}: {id:?}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn prop_token_refusal_remaps_only_401_to_503() {
+        use crate::prop;
+        use rand::Rng;
+
+        let session = SpotifySession::unconnected();
+        prop::check("token_refusal_status", |rng, case| {
+            let code = rng.random_range(400u16..=599);
+            let Ok(status) = StatusCode::from_u16(code) else {
+                return;
+            };
+            let mapped = token_refusal(&session, api_error(status, "err"))
+                .downcast::<SpotifyApiError>()
+                .unwrap()
+                .status;
+            let expected = if status == StatusCode::UNAUTHORIZED {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                status
+            };
+            assert_eq!(mapped, expected, "case {case}: status={status}");
+        });
+    }
 }

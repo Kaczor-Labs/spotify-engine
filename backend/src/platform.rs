@@ -111,4 +111,32 @@ mod tests {
         assert_eq!(clock(500, 0, 0.0).within(0, -3), 500, "a negative length");
         assert_eq!(clock(i64::MAX, 0, 8.0).within(i64::MAX, i64::MAX), i64::MAX);
     }
+
+    #[test]
+    fn prop_playback_clock_never_panics_and_stays_inside_track_bounds() {
+        use crate::prop;
+
+        prop::check("playback_clock", |rng, case| {
+            let clock = PlaybackClock {
+                position_ms: prop::edge_i64(rng),
+                timestamp_ms: prop::edge_i64(rng),
+                speed: prop::edge_f64(rng),
+            };
+            let now = prop::edge_i64(rng);
+            let duration = prop::edge_i64(rng);
+
+            let raw = clock.at(now);
+            if now <= clock.timestamp_ms {
+                assert_eq!(raw, clock.position_ms, "case {case}: must not rewind");
+            }
+            let bounded = clock.within(now, duration);
+            assert!(bounded >= 0, "case {case}: {clock:?} now={now}");
+            if duration > 0 {
+                assert!(
+                    bounded <= duration,
+                    "case {case}: bounded={bounded} > duration={duration}"
+                );
+            }
+        });
+    }
 }

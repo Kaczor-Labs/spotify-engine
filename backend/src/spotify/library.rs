@@ -581,4 +581,126 @@ mod tests {
         assert_eq!(cursor_start(&artists, Some("a")), Some(1));
         assert_eq!(cursor_start(&artists, Some("gone")), None);
     }
+
+    #[test]
+    fn prop_library_uri_classification_and_cursor_start_invariants() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("library_uris_and_cursor", |rng, case| {
+            let kind = *prop::pick(
+                rng,
+                &[
+                    "", "track", "album", "artist", "show", "episode", "playlist", "user",
+                ],
+            );
+            let id = if rng.random_bool(0.3) {
+                String::new()
+            } else {
+                prop::spotify_id(rng, 10)
+            };
+            let uri = format!("spotify:{kind}:{id}");
+            let set = set_for(&uri);
+            let pl = is_playlist(&uri);
+            // Mutually exclusive, and never accepts an invalid URI (empty kind or id).
+            assert!(!(set.is_some() && pl), "case {case}: {uri:?}");
+            if Uri::parse(&uri).is_none() {
+                assert!(set.is_none() && !pl, "case {case}: accepted {uri:?}");
+            }
+
+            let count = rng.random_range(0..=15);
+            let mut ids: Vec<String> = (0..count).map(|i| format!("art{i}")).collect();
+            let artists: Vec<Entry> = ids
+                .iter()
+                .map(|id| Entry {
+                    uri: json::uri("artist", id),
+                    added_at: 0,
+                })
+                .collect();
+            assert_eq!(cursor_start(&artists, None), Some(0), "case {case}");
+            if !ids.is_empty() {
+                let idx = rng.random_range(0..ids.len());
+                assert_eq!(
+                    cursor_start(&artists, Some(&ids[idx])),
+                    Some(idx + 1),
+                    "case {case}"
+                );
+            }
+            let absent = format!("missing_{}", prop::spotify_id(rng, 6));
+            ids.retain(|id| id == &absent);
+            if ids.is_empty() {
+                assert_eq!(
+                    cursor_start(&artists, Some(&absent)),
+                    None,
+                    "case {case}: absent cursor must end paging"
+                );
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn prop_apply_to_cache_deduplicates_writes_and_removes_every_match() {
+        use crate::prop;
+        use rand::Rng;
+
+        const URIS: &[&str] = &[
+            "spotify:track:1",
+            "spotify:track:2",
+            "spotify:track:3",
+            "spotify:track:4",
+            "spotify:track:5",
+        ];
+        prop::check_async("library_apply_to_cache", 64, async |rng, case| {
+            let session = SpotifySession::unconnected();
+            let init_len = rng.random_range(0..=URIS.len());
+            let mut initial = Vec::new();
+            for &u in &URIS[..init_len] {
+                initial.push(Entry {
+                    uri: u.to_string(),
+                    added_at: 1,
+                });
+            }
+            *session
+                .caches()
+                .library
+                .slot("collection")
+                .unwrap()
+                .lock()
+                .await = Some(CachedSet {
+                entries: initial,
+                fetched: Instant::now(),
+            });
+            let batch_len = rng.random_range(1..=10);
+            let batch: Vec<String> = (0..batch_len)
+                .map(|_| (*prop::pick(rng, URIS)).to_string())
+                .collect();
+            let removed = rng.random_bool(0.5);
+            apply_to_cache(&session, "collection", &batch, removed, 42).await;
+
+            let cache = session
+                .caches()
+                .library
+                .slot("collection")
+                .unwrap()
+                .lock()
+                .await;
+            let entries = &cache.as_ref().unwrap().entries;
+            let mut seen = std::collections::HashSet::new();
+            for entry in entries {
+                assert!(
+                    seen.insert(entry.uri.as_str()),
+                    "case {case}: duplicate {} in cache",
+                    entry.uri
+                );
+            }
+            for uri in &batch {
+                assert_eq!(
+                    seen.contains(uri.as_str()),
+                    !removed,
+                    "case {case}: uri={uri} removed={removed}"
+                );
+            }
+        })
+        .await;
+    }
 }

@@ -977,4 +977,137 @@ mod tests {
         assert!(playlist_id("37i9dQZF1DXcBWIGoYBM5M").is_ok());
         assert!(playlist_id("not-an-id!").is_err());
     }
+
+    #[test]
+    fn prop_local_track_keeps_ampersands_and_never_has_negative_duration() {
+        use crate::prop;
+        use rand::Rng;
+
+        const TEXT_CHARS: &[char] = &['a', 'B', '0', '&', ' ', '-', '_', '.', 'ą'];
+        prop::check("playlists_local_track", |rng, case| {
+            let artist = prop::string_from(rng, TEXT_CHARS, 16);
+            let album = prop::string_from(rng, TEXT_CHARS, 16);
+            let title = prop::string_from(rng, TEXT_CHARS, 16);
+            let secs_str = match rng.random_range(0..4) {
+                0 => prop::edge_i64(rng).to_string(),
+                1 => prop::edge_u64(rng).to_string(),
+                2 => rng.random_range(0..=36_000).to_string(),
+                _ => prop::hostile_string(rng, 10),
+            };
+            let encode = |s: &str| s.replace(' ', "+");
+            let uri = format!(
+                "spotify:local:{}:{}:{}:{}",
+                encode(&artist),
+                encode(&album),
+                encode(&title),
+                secs_str
+            );
+            let track = local_track(&uri);
+            assert_eq!(track["artists"][0]["name"], artist, "case {case}");
+            assert_eq!(track["album"]["name"], album, "case {case}");
+            assert_eq!(track["name"], title, "case {case}");
+            assert_eq!(track["external_ids"], json!({}), "case {case}");
+            assert_eq!(track["popularity"], 0, "case {case}");
+            let duration = track["duration_ms"].as_i64().expect("duration_ms is i64");
+            assert!(duration >= 0, "case {case}: negative duration {duration}");
+            let expected = secs_str
+                .parse::<i64>()
+                .ok()
+                .and_then(|s| s.checked_mul(1000))
+                .filter(|d| *d >= 0)
+                .unwrap_or(0);
+            assert_eq!(duration, expected, "case {case}: secs={secs_str:?}");
+        });
+    }
+
+    #[test]
+    fn prop_reorder_op_accepts_only_in_bounds_whole_number_moves() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("playlists_reorder_op", |rng, case| {
+            let total = rng.random_range(0i32..=25);
+            let start = rng.random_range(-3i64..=30);
+            let before = rng.random_range(-3i64..=30);
+            let (len_value, parsed_len) = match rng.random_range(0..6) {
+                0 => (None, Some(1i64)),
+                1 => (Some(Value::Null), Some(1i64)),
+                2 => {
+                    let n = rng.random_range(-2i64..=30);
+                    (Some(json!(n)), Some(n))
+                }
+                3 => (Some(json!("2")), None),
+                4 => (Some(json!(1.5)), None),
+                _ => (Some(json!(u64::MAX)), None),
+            };
+            let mut body = json!({ "range_start": start, "insert_before": before });
+            if let Some(value) = len_value {
+                body["range_length"] = value;
+            }
+            let valid = parsed_len.is_some_and(|len| {
+                start >= 0
+                    && len >= 1
+                    && start.saturating_add(len) <= i64::from(total)
+                    && before >= 0
+                    && before <= i64::from(total)
+                    && !(before > start && before < start + len)
+            });
+            let result = reorder_op(&body, total);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "case {case}: total={total} body={body}"
+            );
+        });
+    }
+
+    #[test]
+    fn prop_removal_positions_are_strictly_descending_and_match_contents() {
+        use crate::prop;
+        use rand::Rng;
+
+        const TRACKS: &[&str] = &[
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "spotify:track:d",
+        ];
+        prop::check("playlists_removal_positions", |rng, case| {
+            let len = rng.random_range(0..=20);
+            let contents: Vec<String> = (0..len)
+                .map(|_| (*prop::pick(rng, TRACKS)).to_string())
+                .collect();
+            let entry_count = rng.random_range(0..=8);
+            let entries: Vec<Value> = (0..entry_count)
+                .map(|_| {
+                    let uri = *prop::pick(rng, TRACKS);
+                    match rng.random_range(0..3) {
+                        0 => json!({ "uri": uri }),
+                        1 => {
+                            let pos_count = rng.random_range(0..=5);
+                            let positions: Vec<u64> = (0..pos_count)
+                                .map(|_| rng.random_range(0..=(len as u64 + 3)))
+                                .collect();
+                            json!({ "uri": uri, "positions": positions })
+                        }
+                        _ => json!({ "uri": uri, "positions": "bad" }),
+                    }
+                })
+                .collect();
+            let removals = removal_positions(&entries, &contents);
+            for window in removals.windows(2) {
+                assert!(
+                    window[0].0 > window[1].0,
+                    "case {case}: must be strictly descending: {removals:?}"
+                );
+            }
+            for (pos, uri) in &removals {
+                assert_eq!(
+                    contents.get(*pos as usize).map(String::as_str),
+                    Some(uri.as_str()),
+                    "case {case}: position {pos} does not hold {uri}"
+                );
+            }
+        });
+    }
 }

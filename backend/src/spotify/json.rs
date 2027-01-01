@@ -346,4 +346,48 @@ mod tests {
         assert_eq!(artist.name, "Daft Punk");
         assert!(artist.id.is_some());
     }
+
+    #[test]
+    fn prop_page_next_advances_by_window_and_always_terminates() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("json_page_next", |rng, case| {
+            let url = PageUrl::new("/me/tracks", Default::default());
+            let limit = rng.random_range(1..=100);
+            let total = rng.random_range(0..=400);
+            let mut offset = 0usize;
+            let mut steps = 0usize;
+            loop {
+                // Even when every item fails hydration (0 items returned),
+                // paging must advance by `limit` and terminate.
+                let hydrated = rng.random_range(0..=limit);
+                let items = vec![json!(null); hydrated];
+                let p = page(items, offset, limit, total, &url);
+                steps += 1;
+                match p["next"].as_str() {
+                    Some(next_url) => {
+                        let parsed = url::Url::parse(next_url).unwrap();
+                        let next_offset: usize = parsed
+                            .query_pairs()
+                            .find(|(k, _)| k == "offset")
+                            .unwrap()
+                            .1
+                            .parse()
+                            .unwrap();
+                        assert_eq!(next_offset, offset + limit, "case {case}");
+                        assert!(next_offset < total, "case {case}");
+                        offset = next_offset;
+                    }
+                    None => {
+                        assert!(offset.saturating_add(limit) >= total, "case {case}");
+                        break;
+                    }
+                }
+                assert!(steps <= total + 1, "case {case}: pagination looped");
+            }
+            let expected_steps = total.div_ceil(limit).max(1);
+            assert_eq!(steps, expected_steps, "case {case}");
+        });
+    }
 }

@@ -845,4 +845,132 @@ mod tests {
         assert_eq!(time_from_millis(i64::MAX), Time::from_micros(i64::MAX));
         assert_eq!(time_from_millis(i64::MIN), Time::from_micros(i64::MIN));
     }
+
+    #[test]
+    fn prop_mpris_player_keeps_positions_seeked_volume_and_can_seek_valid() {
+        use crate::prop;
+        use rand::Rng;
+
+        let make_item = |uri: &str, duration_ms: i64| {
+            json!({
+                "uri": uri,
+                "decorations": {
+                    "identity": { "name": "Song" },
+                    "playback": { "duration_ms": duration_ms },
+                }
+            })
+        };
+
+        prop::check("mpris_player_invariants", |rng, case| {
+            // Standalone volume & time edge properties.
+            let v = prop::edge_f64(rng);
+            match volume_command(v) {
+                None => assert!(v.is_nan(), "case {case}: rejected finite {v}"),
+                Some(cmd) => {
+                    assert!(!v.is_nan(), "case {case}: accepted NaN");
+                    let pct = cmd["volume"].as_u64().unwrap();
+                    assert!(pct <= 100, "case {case}: pct={pct}");
+                }
+            }
+            let _ = time_from_millis(prop::edge_i64(rng));
+
+            // Event sequence invariants on Player.
+            let mut player = Player::default();
+            let mut now_ms = 1_000_000i64;
+            let uris = [
+                "spotify:track:1111111111111111111111",
+                "spotify:track:2222222222222222222222",
+            ];
+            for step in 0..20 {
+                now_ms = now_ms.saturating_add(rng.random_range(0..=5_000));
+                let before_can_seek = player.can_seek();
+                let before_uri = player.item.as_ref().map(|item| item.uri.clone());
+                let event = match rng.random_range(0..7) {
+                    0 => json!({ "type": "auth_state", "logged_in": rng.random_bool(0.7) }),
+                    1 => {
+                        let dur = *prop::pick(rng, &[-10, 0, 1_000, 180_000]);
+                        let pos = prop::edge_i64(rng).clamp(-1_000_000, 1_000_000);
+                        let st = *prop::pick(rng, &["playing", "paused", "buffering", "idle"]);
+                        json!({
+                            "type": "playback_state",
+                            "status": st,
+                            "item": make_item(prop::pick(rng, &uris), dur),
+                            "volume": prop::edge_f64(rng),
+                            "position": { "position_ms": pos, "timestamp_ms": now_ms, "speed": 1.0 },
+                        })
+                    }
+                    2 => {
+                        let dur = *prop::pick(rng, &[0, 60_000, 240_000]);
+                        let next_uri = *prop::pick(rng, &uris);
+                        json!({ "type": "track_changed", "item": make_item(next_uri, dur) })
+                    }
+                    3 => {
+                        let st = *prop::pick(rng, &["playing", "paused", "buffering", "idle"]);
+                        json!({ "type": "playback_changed", "status": st })
+                    }
+                    4 => json!({ "type": "volume_changed", "volume": prop::edge_f64(rng) }),
+                    5 => {
+                        let pos = prop::edge_i64(rng).clamp(-1_000_000, 1_000_000);
+                        json!({
+                            "type": "position_sync",
+                            "position": { "position_ms": pos, "timestamp_ms": now_ms, "speed": 1.0 },
+                        })
+                    }
+                    _ => json!({ "type": "reset_marker" }),
+                };
+
+                let update = if event["type"] == "reset_marker" {
+                    player.reset()
+                } else {
+                    player.apply_at(&event, now_ms)
+                };
+
+                // CanSeek is announced iff can_seek() actually changed.
+                let announced_can_seek = update
+                    .properties
+                    .iter()
+                    .any(|prop| matches!(prop, Property::CanSeek(_)));
+                assert_eq!(
+                    announced_can_seek,
+                    player.can_seek() != before_can_seek,
+                    "case {case} step {step}"
+                );
+
+                // Position and Seeked always stay inside [0, duration_ms].
+                let duration_ms = player.item.as_ref().map_or(0, |item| item.duration_ms);
+                let pos = player.position_ms(now_ms);
+                assert!(pos >= 0, "case {case} step {step}: pos={pos}");
+                if duration_ms > 0 {
+                    assert!(
+                        pos <= duration_ms,
+                        "case {case} step {step}: pos={pos} > duration={duration_ms}"
+                    );
+                }
+                if let Some(seeked) = update.seeked {
+                    let seeked_ms = seeked.as_millis();
+                    assert!(
+                        seeked_ms >= 0,
+                        "case {case} step {step}: seeked={seeked_ms}"
+                    );
+                    if duration_ms > 0 {
+                        assert!(
+                            seeked_ms <= duration_ms,
+                            "case {case} step {step}: seeked={seeked_ms} > duration={duration_ms}"
+                        );
+                    }
+                }
+                // Switching to a different track resets position to 0.
+                if event["type"] == "track_changed" {
+                    let after_uri = player.item.as_ref().map(|item| item.uri.clone());
+                    if after_uri != before_uri {
+                        assert_eq!(
+                            player.position_ms(now_ms),
+                            0,
+                            "case {case} step {step}: new track must start at 0"
+                        );
+                    }
+                }
+            }
+        });
+    }
 }

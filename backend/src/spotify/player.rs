@@ -1386,4 +1386,194 @@ mod tests {
         );
         drop(ids);
     }
+
+    #[test]
+    fn prop_play_command_enforces_position_ms_and_spotify_uris() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("player_play_command", |rng, case| {
+            let mut body = serde_json::Map::new();
+            let valid_uri = format!("spotify:track:{}", prop::spotify_id(rng, 12));
+            let invalid_uri = prop::pick(
+                rng,
+                &[
+                    "",
+                    "spotify:track:",
+                    "spotify::abc",
+                    "https://open.spotify.com/track/abc",
+                    "track:abc",
+                ],
+            );
+            let mode = rng.random_range(0..5);
+            let (starts_anew, has_bad_uri) = match mode {
+                0 => (false, false),
+                1 => {
+                    body.insert("context_uri".into(), json!(valid_uri));
+                    (true, false)
+                }
+                2 => {
+                    body.insert("context_uri".into(), json!(invalid_uri));
+                    (true, true)
+                }
+                3 => {
+                    body.insert("uris".into(), json!([valid_uri]));
+                    (true, false)
+                }
+                _ => {
+                    body.insert("uris".into(), json!([valid_uri, invalid_uri]));
+                    (true, true)
+                }
+            };
+            let bad_offset_uri = rng.random_bool(0.25);
+            if bad_offset_uri {
+                body.insert("offset".into(), json!({ "uri": invalid_uri }));
+            }
+
+            let pos_kind = rng.random_range(0..5);
+            match pos_kind {
+                0 => {}
+                1 => {
+                    body.insert("position_ms".into(), json!(0));
+                }
+                2 => {
+                    let pos = rng.random_range(1u64..=10_000_000);
+                    body.insert("position_ms".into(), json!(pos));
+                }
+                3 => {
+                    let neg = rng.random_range(-100_000i64..0);
+                    body.insert("position_ms".into(), json!(neg));
+                }
+                _ => {
+                    body.insert("position_ms".into(), json!("1000"));
+                }
+            }
+
+            let result = play_command(Some(&Value::Object(body)));
+            let status = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<SpotifyApiError>())
+                .map(|e| e.status);
+
+            match pos_kind {
+                3 | 4 => assert_eq!(
+                    status,
+                    Some(StatusCode::BAD_REQUEST),
+                    "case {case}: non-u64 position_ms must be 400"
+                ),
+                2 => assert_eq!(
+                    status,
+                    Some(StatusCode::NOT_IMPLEMENTED),
+                    "case {case}: positive position_ms must be 501"
+                ),
+                1 if !starts_anew => assert_eq!(
+                    status,
+                    Some(StatusCode::NOT_IMPLEMENTED),
+                    "case {case}: position_ms 0 on bare resume must be 501"
+                ),
+                _ if has_bad_uri || bad_offset_uri => assert_eq!(
+                    status,
+                    Some(StatusCode::BAD_REQUEST),
+                    "case {case}: invalid uri must be 400"
+                ),
+                _ => {
+                    let cmd = result.expect("valid play body must succeed");
+                    assert_eq!(cmd.is_some(), starts_anew, "case {case}");
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn prop_observer_pause_state_machine_never_skips_play_after_pause() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check_async("player_observer_pause_sm", 64, async |rng, case| {
+            let observer = Observer::new(playing_on("phone"));
+            let base = Instant::now();
+            let mut pause_active = false;
+            for step in 1u64..=16 {
+                let tick = base + Duration::from_millis(step);
+                match rng.random_range(0..5) {
+                    // User pauses: local pause is now active.
+                    0 => {
+                        observer.seen().pause_sent = Some(tick);
+                        pause_active = true;
+                    }
+                    // Dealer pushes a fresh cluster: supersedes any earlier pause.
+                    1 => {
+                        *observer.seen() = Seen::now(playing_on("phone"));
+                        pause_active = false;
+                    }
+                    // A stale refresh reads the cluster, optionally racing with a pause.
+                    2 => {
+                        observer.seen().at = SystemTime::UNIX_EPOCH;
+                        let pause_during = rng.random_bool(0.5);
+                        let obs = &observer;
+                        let _ = obs
+                            .cluster_or(|| async {
+                                if pause_during {
+                                    obs.seen().pause_sent = Some(tick);
+                                }
+                                Ok(playing_on("phone"))
+                            })
+                            .await
+                            .unwrap();
+                        pause_active = pause_during;
+                    }
+                    // `starting` succeeds (optionally racing with a new pause during the call).
+                    3 => {
+                        let pause_during = rng.random_bool(0.5);
+                        let obs = &observer;
+                        obs.starting(async {
+                            if pause_during {
+                                obs.seen().pause_sent = Some(tick);
+                            }
+                            Ok::<_, ()>(())
+                        })
+                        .await
+                        .unwrap();
+                        pause_active = pause_during;
+                    }
+                    // `starting` fails: must NEVER clear an active pause.
+                    _ => {
+                        let _ = observer.starting(async { Err::<(), _>("offline") }).await;
+                    }
+                }
+                assert_eq!(
+                    observer.plays_already("phone"),
+                    !pause_active,
+                    "case {case} step {step}: pause_active={pause_active}"
+                );
+            }
+        })
+        .await;
+    }
+
+    #[test]
+    fn prop_volume_conversion_is_bounded_monotonic_and_roundtrips() {
+        use crate::prop;
+        use rand::Rng;
+
+        for p in 0..=100u32 {
+            assert_eq!(volume_percent(u32::from(remote_volume(p))), p);
+        }
+        prop::check("player_volume_bounds", |rng, case| {
+            let a: u32 = rng.random();
+            let b: u32 = rng.random();
+            assert!(volume_percent(a) <= 100, "case {case}: a={a}");
+            if a <= b {
+                assert!(
+                    volume_percent(a) <= volume_percent(b),
+                    "case {case}: not monotonic for {a} <= {b}"
+                );
+                assert!(
+                    remote_volume(a) <= remote_volume(b),
+                    "case {case}: remote_volume not monotonic for {a} <= {b}"
+                );
+            }
+        });
+    }
 }

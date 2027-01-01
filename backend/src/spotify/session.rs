@@ -840,4 +840,89 @@ mod tests {
             assert!(valid_device_name(refused).is_err(), "{refused:?}");
         }
     }
+
+    #[test]
+    fn prop_valid_device_name_enforces_byte_limit_and_no_controls() {
+        use crate::prop;
+
+        prop::check("session_device_name", |rng, case| {
+            let raw = prop::hostile_string(rng, 80);
+            let trimmed = raw.trim();
+            let expected_ok = !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && !trimmed.chars().any(char::is_control);
+            match valid_device_name(&raw) {
+                Ok(name) => {
+                    assert!(expected_ok, "case {case}: accepted {raw:?}");
+                    assert_eq!(name, trimmed, "case {case}");
+                    assert!(name.len() <= 64, "case {case}");
+                }
+                Err(_) => {
+                    assert!(!expected_ok, "case {case}: rejected {raw:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn prop_slot_backoff_and_account_check_invariants() {
+        use crate::prop;
+        use rand::Rng;
+
+        prop::check("session_slot_and_account", |rng, case| {
+            // `account_check`: only "premium" passes; missing product info is a
+            // transient error (never NotPremium); anything else is NotPremium.
+            let raw_type = prop::hostile_string(rng, 12);
+            let checked = account_check(Some(&raw_type));
+            if raw_type == "premium" {
+                assert!(matches!(checked, Ok(None)), "case {case}");
+            } else {
+                assert!(
+                    matches!(checked, Ok(Some(Connected::NotPremium))),
+                    "case {case}: {raw_type:?}"
+                );
+            }
+            assert!(account_check(None).is_err(), "case {case}");
+
+            // `install` + `still_failed` transitions for refusal vs offline vs no login.
+            let mut slot = Slot::default();
+            let outcome = match rng.random_range(0..4) {
+                0 => Ok(Connected::NoLogin),
+                1 => Ok(Connected::LoginRefused),
+                2 => Ok(Connected::NotPremium),
+                _ => Err(anyhow!("network error")),
+            };
+            let result = install(&mut slot, outcome);
+            match result {
+                Err(Unavailable::NoLogin) => {
+                    assert!(!slot.not_premium, "case {case}");
+                    if let Some((at, reason)) = slot.last_failure {
+                        assert_eq!(reason, Unavailable::NoLogin, "case {case}");
+                        let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                        let cached = still_failed(Some((at, reason)), at + elapsed);
+                        assert_eq!(
+                            cached.is_some(),
+                            elapsed < RETRY_AFTER_FAILURE,
+                            "case {case}"
+                        );
+                    }
+                }
+                Err(Unavailable::Offline) => {
+                    assert!(!slot.not_premium, "case {case}");
+                    let (at, reason) = slot.last_failure.expect("offline must record failure");
+                    assert_eq!(reason, Unavailable::Offline, "case {case}");
+                    let elapsed = Duration::from_secs(rng.random_range(0..=90));
+                    assert_eq!(
+                        still_failed(Some((at, reason)), at + elapsed).is_some(),
+                        elapsed < RETRY_AFTER_FAILURE,
+                        "case {case}"
+                    );
+                }
+                Err(Unavailable::NotPremium) => {
+                    assert!(slot.not_premium, "case {case}");
+                }
+                Ok(_) => unreachable!(),
+            }
+        });
+    }
 }
