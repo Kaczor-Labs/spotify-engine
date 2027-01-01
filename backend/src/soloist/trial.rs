@@ -13,28 +13,160 @@ const MAX_BAD_RECORDS: usize = 8;
 /// Soloist's own exit code for an expired build; renewal handles that.
 const EXPIRED_EXIT_CODE: &str = "10";
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct BuildRecord {
-    #[serde(default)]
-    pub early_crashes: u32,
-    #[serde(default)]
-    pub proven: bool,
-    /// When the build was marked bad, in Unix seconds.
-    #[serde(default)]
-    pub bad_at: Option<u64>,
-    /// The server's ETag of a bad build, so it is not downloaded again.
-    #[serde(default)]
-    pub etag: Option<String>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildRecord {
+    /// Has not yet outlived `EARLY_EXIT_SECS`.
+    Unproven { early_crashes: u32 },
+    /// Outlived `EARLY_EXIT_SECS` at least once; gets `BAD_AFTER_PROVEN` tries.
+    Proven { early_crashes: u32 },
+    /// Hit its early-crash limit and is avoided on future installs.
+    Bad {
+        /// When the build was marked bad, in Unix seconds.
+        bad_at: u64,
+        /// The server's ETag of a bad build, so it is not downloaded again.
+        etag: Option<String>,
+    },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+impl Default for BuildRecord {
+    fn default() -> Self {
+        Self::Unproven { early_crashes: 0 }
+    }
+}
+
+impl BuildRecord {
+    fn bad_at(&self) -> Option<u64> {
+        match self {
+            Self::Bad { bad_at, .. } => Some(*bad_at),
+            Self::Unproven { .. } | Self::Proven { .. } => None,
+        }
+    }
+
+    fn bad_etag(&self) -> Option<&str> {
+        match self {
+            Self::Bad { etag, .. } => etag.as_deref(),
+            Self::Unproven { .. } | Self::Proven { .. } => None,
+        }
+    }
+}
+
+impl Serialize for BuildRecord {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            early_crashes: u32,
+            proven: bool,
+            bad_at: Option<u64>,
+            etag: Option<&'a str>,
+        }
+        let wire = match self {
+            Self::Unproven { early_crashes } => Wire {
+                early_crashes: *early_crashes,
+                proven: false,
+                bad_at: None,
+                etag: None,
+            },
+            Self::Proven { early_crashes } => Wire {
+                early_crashes: *early_crashes,
+                proven: true,
+                bad_at: None,
+                etag: None,
+            },
+            Self::Bad { bad_at, etag } => Wire {
+                early_crashes: 0,
+                proven: false,
+                bad_at: Some(*bad_at),
+                etag: etag.as_deref(),
+            },
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for BuildRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            early_crashes: u32,
+            #[serde(default)]
+            proven: bool,
+            #[serde(default)]
+            bad_at: Option<u64>,
+            #[serde(default)]
+            etag: Option<String>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(if let Some(bad_at) = wire.bad_at {
+            Self::Bad {
+                bad_at,
+                etag: wire.etag,
+            }
+        } else if wire.proven {
+            Self::Proven {
+                early_crashes: wire.early_crashes,
+            }
+        } else {
+            Self::Unproven {
+                early_crashes: wire.early_crashes,
+            }
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub build: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trial {
-    #[serde(default)]
-    pub launched_build: Option<String>,
-    #[serde(default)]
-    pub launched_at: Option<u64>,
-    #[serde(default)]
+    pub launched: Option<Launch>,
     pub builds: BTreeMap<String, BuildRecord>,
+}
+
+impl Serialize for Trial {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            launched_build: Option<&'a str>,
+            launched_at: Option<u64>,
+            builds: &'a BTreeMap<String, BuildRecord>,
+        }
+        let (launched_build, launched_at) = match &self.launched {
+            Some(launch) => (Some(launch.build.as_str()), Some(launch.at)),
+            None => (None, None),
+        };
+        Wire {
+            launched_build,
+            launched_at,
+            builds: &self.builds,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Trial {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(default)]
+            launched_build: Option<String>,
+            #[serde(default)]
+            launched_at: Option<u64>,
+            #[serde(default)]
+            builds: BTreeMap<String, BuildRecord>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            launched: wire
+                .launched_build
+                .zip(wire.launched_at)
+                .map(|(build, at)| Launch { build, at }),
+            builds: wire.builds,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -75,8 +207,10 @@ pub fn is_crash(status: &str) -> bool {
 impl Trial {
     /// Records that the host starts `build` now.
     pub fn launch(&mut self, build: &str, now: u64) {
-        self.launched_build = Some(build.to_string());
-        self.launched_at = Some(now);
+        self.launched = Some(Launch {
+            build: build.to_string(),
+            at: now,
+        });
     }
 
     /// Records how the launched build ended, and returns the verdict and the
@@ -88,46 +222,64 @@ impl Trial {
         now: u64,
         etag: impl FnOnce(&str) -> Option<String>,
     ) -> (Verdict, Option<String>) {
-        let (Some(build), Some(launched_at)) =
-            (self.launched_build.take(), self.launched_at.take())
+        let Some(Launch {
+            build,
+            at: launched_at,
+        }) = self.launched.take()
         else {
             return (Verdict::Ignored, None);
         };
         if now.saturating_sub(launched_at) >= EARLY_EXIT_SECS {
             let record = self.builds.entry(build.clone()).or_default();
-            record.proven = true;
-            record.early_crashes = 0;
+            match record {
+                BuildRecord::Bad { .. } => {}
+                BuildRecord::Unproven { .. } | BuildRecord::Proven { .. } => {
+                    *record = BuildRecord::Proven { early_crashes: 0 };
+                }
+            }
             return (Verdict::Proven, Some(build));
         }
         if !crashed {
             return (Verdict::Clean, Some(build));
         }
         let record = self.builds.entry(build.clone()).or_default();
-        record.early_crashes = record.early_crashes.saturating_add(1);
-        let limit = if record.proven {
-            BAD_AFTER_PROVEN
-        } else {
-            BAD_AFTER
-        };
-        if record.early_crashes < limit {
-            return (Verdict::EarlyCrash, Some(build));
+        match record {
+            BuildRecord::Bad { .. } => (Verdict::Bad, Some(build)),
+            BuildRecord::Unproven { early_crashes } => {
+                *early_crashes = early_crashes.saturating_add(1);
+                if *early_crashes < BAD_AFTER {
+                    return (Verdict::EarlyCrash, Some(build));
+                }
+                *record = BuildRecord::Bad {
+                    bad_at: now,
+                    etag: etag(&build),
+                };
+                (Verdict::Bad, Some(build))
+            }
+            BuildRecord::Proven { early_crashes } => {
+                *early_crashes = early_crashes.saturating_add(1);
+                if *early_crashes < BAD_AFTER_PROVEN {
+                    return (Verdict::EarlyCrash, Some(build));
+                }
+                *record = BuildRecord::Bad {
+                    bad_at: now,
+                    etag: etag(&build),
+                };
+                (Verdict::Bad, Some(build))
+            }
         }
-        record.bad_at = Some(now);
-        record.etag = etag(&build);
-        (Verdict::Bad, Some(build))
     }
 
     pub fn is_bad(&self, build: &str) -> bool {
         self.builds
             .get(build)
-            .is_some_and(|record| record.bad_at.is_some())
+            .is_some_and(|record| matches!(record, BuildRecord::Bad { .. }))
     }
 
     pub fn bad_etags(&self) -> Vec<&str> {
         self.builds
             .values()
-            .filter(|record| record.bad_at.is_some())
-            .filter_map(|record| record.etag.as_deref())
+            .filter_map(BuildRecord::bad_etag)
             .collect()
     }
 
@@ -136,13 +288,13 @@ impl Trial {
         let mut bad: Vec<(u64, String)> = self
             .builds
             .iter()
-            .filter_map(|(id, record)| Some((record.bad_at?, id.clone())))
+            .filter_map(|(id, record)| Some((record.bad_at()?, id.clone())))
             .collect();
         bad.sort();
         let dropped = bad.len().saturating_sub(MAX_BAD_RECORDS);
         let forgotten: Vec<String> = bad.into_iter().take(dropped).map(|(_, id)| id).collect();
         self.builds.retain(|id, record| {
-            (record.bad_at.is_some() && !forgotten.contains(id)) || installed.contains(id)
+            (record.bad_at().is_some() && !forgotten.contains(id)) || installed.contains(id)
         });
     }
 }
@@ -163,13 +315,24 @@ mod tests {
         assert!(!trial.is_bad("new"));
         assert_eq!(run(&mut trial, "new", 200, 59, true), Verdict::Bad);
         assert!(trial.is_bad("new"));
-        assert_eq!(trial.builds["new"].bad_at, Some(259));
+        assert_eq!(
+            trial.builds["new"],
+            BuildRecord::Bad {
+                bad_at: 259,
+                etag: None,
+            }
+        );
     }
 
     #[test]
     fn a_crash_count_at_its_ceiling_still_marks_the_build_bad() {
         let mut trial = Trial::default();
-        trial.builds.entry("worn".into()).or_default().early_crashes = u32::MAX;
+        trial.builds.insert(
+            "worn".into(),
+            BuildRecord::Unproven {
+                early_crashes: u32::MAX,
+            },
+        );
         assert_eq!(run(&mut trial, "worn", 100, 1, true), Verdict::Bad);
         assert!(trial.is_bad("worn"));
     }
@@ -198,7 +361,10 @@ mod tests {
         let mut trial = Trial::default();
         assert_eq!(run(&mut trial, "new", 0, 5, true), Verdict::EarlyCrash);
         assert_eq!(run(&mut trial, "new", 100, 3600, false), Verdict::Proven);
-        assert_eq!(trial.builds["new"].early_crashes, 0);
+        assert_eq!(
+            trial.builds["new"],
+            BuildRecord::Proven { early_crashes: 0 }
+        );
         assert_eq!(run(&mut trial, "new", 5000, 5, true), Verdict::EarlyCrash);
         assert!(!trial.is_bad("new"));
     }
@@ -213,7 +379,104 @@ mod tests {
             (Verdict::Ignored, None),
             "no launch"
         );
-        assert_eq!(trial.launched_build, None);
+        assert_eq!(trial.launched, None);
+    }
+
+    #[test]
+    fn bad_state_is_absorbing_and_keeps_its_timestamp_and_etag() {
+        let mut trial = Trial::default();
+        run(&mut trial, "bad", 0, 1, true);
+        trial.launch("bad", 10);
+        assert_eq!(
+            trial.exited(true, 11, |_| Some("\"v1\"".into())),
+            (Verdict::Bad, Some("bad".into()))
+        );
+        let original = BuildRecord::Bad {
+            bad_at: 11,
+            etag: Some("\"v1\"".into()),
+        };
+        assert_eq!(trial.builds["bad"], original);
+
+        // Neither a later long run nor another crash overwrites bad_at/etag.
+        assert_eq!(run(&mut trial, "bad", 100, 3600, false), Verdict::Proven);
+        assert_eq!(trial.builds["bad"], original);
+        trial.launch("bad", 5000);
+        assert_eq!(
+            trial.exited(true, 5001, |_| None),
+            (Verdict::Bad, Some("bad".into()))
+        );
+        assert_eq!(trial.builds["bad"], original);
+    }
+
+    #[test]
+    fn trial_json_preserves_legacy_disk_format_and_normalizes_impossible_states() {
+        let legacy = r#"{
+            "launched_build": "active",
+            "launched_at": 1700000000,
+            "builds": {
+                "unproven": { "early_crashes": 1, "proven": false, "bad_at": null, "etag": null },
+                "proven": { "early_crashes": 2, "proven": true, "bad_at": null, "etag": null },
+                "bad": { "early_crashes": 2, "proven": false, "bad_at": 259, "etag": "\"tag\"" },
+                "contradictory": { "early_crashes": 0, "proven": true, "bad_at": 300, "etag": "\"v2\"" },
+                "minimal": {}
+            }
+        }"#;
+        let parsed: Trial = serde_json::from_str(legacy).unwrap();
+        assert_eq!(
+            parsed.launched,
+            Some(Launch {
+                build: "active".into(),
+                at: 1_700_000_000,
+            })
+        );
+        assert_eq!(
+            parsed.builds["unproven"],
+            BuildRecord::Unproven { early_crashes: 1 }
+        );
+        assert_eq!(
+            parsed.builds["proven"],
+            BuildRecord::Proven { early_crashes: 2 }
+        );
+        assert_eq!(
+            parsed.builds["bad"],
+            BuildRecord::Bad {
+                bad_at: 259,
+                etag: Some("\"tag\"".into()),
+            }
+        );
+        assert_eq!(
+            parsed.builds["contradictory"],
+            BuildRecord::Bad {
+                bad_at: 300,
+                etag: Some("\"v2\"".into()),
+            }
+        );
+        assert_eq!(
+            parsed.builds["minimal"],
+            BuildRecord::Unproven { early_crashes: 0 }
+        );
+
+        let value = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(value["launched_build"], "active");
+        assert_eq!(value["launched_at"], 1_700_000_000);
+        assert_eq!(value["builds"]["unproven"]["early_crashes"], 1);
+        assert_eq!(value["builds"]["unproven"]["proven"], false);
+        assert!(value["builds"]["unproven"]["bad_at"].is_null());
+        assert_eq!(value["builds"]["proven"]["early_crashes"], 2);
+        assert_eq!(value["builds"]["proven"]["proven"], true);
+        assert_eq!(value["builds"]["bad"]["bad_at"], 259);
+        assert_eq!(value["builds"]["bad"]["etag"], "\"tag\"");
+        assert_eq!(serde_json::from_value::<Trial>(value).unwrap(), parsed);
+
+        // Half-launched legacy records normalize to no launch.
+        for half in [
+            r#"{"launched_build": "only_build", "launched_at": null}"#,
+            r#"{"launched_build": null, "launched_at": 42}"#,
+            r#"{}"#,
+        ] {
+            let trial: Trial = serde_json::from_str(half).unwrap();
+            assert_eq!(trial.launched, None, "{half}");
+        }
     }
 
     #[test]
@@ -256,21 +519,22 @@ mod tests {
             let mut trial = Trial::default();
             // Seed one build at u32::MAX crashes to prove saturating arithmetic.
             if rng.random_bool(0.3) {
-                trial.builds.insert(
-                    "edge".into(),
-                    BuildRecord {
+                let seeded = if rng.random_bool(0.5) {
+                    BuildRecord::Proven {
                         early_crashes: u32::MAX,
-                        proven: rng.random_bool(0.5),
-                        bad_at: None,
-                        etag: None,
-                    },
-                );
+                    }
+                } else {
+                    BuildRecord::Unproven {
+                        early_crashes: u32::MAX,
+                    }
+                };
+                trial.builds.insert("edge".into(), seeded);
             }
             let builds = ["a", "b", "edge"];
             for step in 0..16 {
                 if rng.random_bool(0.2) {
                     // Exited without launch must be ignored and leave builds intact.
-                    if trial.launched_build.is_none() {
+                    if trial.launched.is_none() {
                         let before = trial.builds.clone();
                         let now = prop::edge_u64(rng);
                         assert_eq!(
@@ -283,7 +547,7 @@ mod tests {
                     continue;
                 }
                 let build = *prop::pick(rng, &builds);
-                let was_bad = trial.is_bad(build);
+                let prev = trial.builds.get(build).cloned();
                 let start = prop::edge_u64(rng);
                 let delta = prop::edge_u64(rng);
                 let end = if rng.random_bool(0.15) {
@@ -293,58 +557,99 @@ mod tests {
                     start.saturating_add(delta)
                 };
                 let crashed = rng.random_bool(0.6);
-                let prev_crashes = trial
-                    .builds
-                    .get(build)
-                    .map_or(0, |record| record.early_crashes);
-                let was_proven = trial.builds.get(build).is_some_and(|record| record.proven);
                 trial.launch(build, start);
                 let (verdict, reported) = trial.exited(crashed, end, |_| Some("\"e\"".into()));
                 assert_eq!(reported.as_deref(), Some(build), "case {case} step {step}");
-                assert_eq!(trial.launched_build, None, "case {case} step {step}");
-                assert_eq!(trial.launched_at, None, "case {case} step {step}");
+                assert_eq!(trial.launched, None, "case {case} step {step}");
 
                 if end.saturating_sub(start) >= EARLY_EXIT_SECS {
                     assert_eq!(verdict, Verdict::Proven, "case {case} step {step}");
-                    let rec = &trial.builds[build];
-                    assert!(rec.proven && rec.early_crashes == 0, "case {case}");
+                    match prev {
+                        Some(ref bad @ BuildRecord::Bad { .. }) => {
+                            assert_eq!(
+                                &trial.builds[build], bad,
+                                "case {case} step {step}: Bad record must remain intact"
+                            );
+                        }
+                        _ => {
+                            assert_eq!(
+                                trial.builds[build],
+                                BuildRecord::Proven { early_crashes: 0 },
+                                "case {case} step {step}"
+                            );
+                        }
+                    }
                 } else if !crashed {
                     assert_eq!(verdict, Verdict::Clean, "case {case} step {step}");
+                    assert_eq!(
+                        trial.builds.get(build),
+                        prev.as_ref(),
+                        "case {case} step {step}"
+                    );
                 } else {
-                    let rec = &trial.builds[build];
-                    let expected_crashes = prev_crashes.saturating_add(1);
-                    let limit = if was_proven {
-                        BAD_AFTER_PROVEN
-                    } else {
-                        BAD_AFTER
-                    };
-                    let should_be_bad = expected_crashes >= limit;
-                    assert_eq!(
-                        rec.early_crashes, expected_crashes,
-                        "case {case} step {step}: crash count mismatch from {prev_crashes}"
-                    );
-                    assert_eq!(
-                        verdict,
-                        if should_be_bad {
-                            Verdict::Bad
-                        } else {
-                            Verdict::EarlyCrash
-                        },
-                        "case {case} step {step}: crashes={expected_crashes} limit={limit}"
-                    );
-                    assert_eq!(
-                        trial.is_bad(build),
-                        was_bad || should_be_bad,
-                        "case {case} step {step}: bad flag mismatch"
-                    );
-                }
-                if was_bad {
-                    assert!(
-                        trial.is_bad(build),
-                        "case {case} step {step}: bad mark must stick"
-                    );
+                    match prev.unwrap_or_default() {
+                        bad @ BuildRecord::Bad { .. } => {
+                            assert_eq!(verdict, Verdict::Bad, "case {case} step {step}");
+                            assert_eq!(
+                                trial.builds[build], bad,
+                                "case {case} step {step}: Bad record must not change"
+                            );
+                        }
+                        BuildRecord::Unproven { early_crashes } => {
+                            let expected = early_crashes.saturating_add(1);
+                            if expected < BAD_AFTER {
+                                assert_eq!(verdict, Verdict::EarlyCrash, "case {case} step {step}");
+                                assert_eq!(
+                                    trial.builds[build],
+                                    BuildRecord::Unproven {
+                                        early_crashes: expected
+                                    },
+                                    "case {case} step {step}"
+                                );
+                            } else {
+                                assert_eq!(verdict, Verdict::Bad, "case {case} step {step}");
+                                assert_eq!(
+                                    trial.builds[build],
+                                    BuildRecord::Bad {
+                                        bad_at: end,
+                                        etag: Some("\"e\"".into()),
+                                    },
+                                    "case {case} step {step}"
+                                );
+                            }
+                        }
+                        BuildRecord::Proven { early_crashes } => {
+                            let expected = early_crashes.saturating_add(1);
+                            if expected < BAD_AFTER_PROVEN {
+                                assert_eq!(verdict, Verdict::EarlyCrash, "case {case} step {step}");
+                                assert_eq!(
+                                    trial.builds[build],
+                                    BuildRecord::Proven {
+                                        early_crashes: expected
+                                    },
+                                    "case {case} step {step}"
+                                );
+                            } else {
+                                assert_eq!(verdict, Verdict::Bad, "case {case} step {step}");
+                                assert_eq!(
+                                    trial.builds[build],
+                                    BuildRecord::Bad {
+                                        bad_at: end,
+                                        etag: Some("\"e\"".into()),
+                                    },
+                                    "case {case} step {step}"
+                                );
+                            }
+                        }
+                    }
                 }
             }
+            let encoded = serde_json::to_string(&trial).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Trial>(&encoded).unwrap(),
+                trial,
+                "case {case}: JSON round-trip failed"
+            );
         });
     }
 }

@@ -22,7 +22,7 @@ use protobuf::{EnumOrUnknown, MessageField};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 const CONNECTION_ID_TIMEOUT: Duration = Duration::from_secs(10);
 /// librespot's own HTTP client waits forever on a dead connection.
@@ -32,28 +32,80 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(15);
 const CLUSTER_MAX_AGE: Duration = Duration::from_secs(60);
 const QUEUE_LENGTH: usize = 20;
 
+/// Monotonic generation of observed clusters, independent of wall-clock
+/// resolution or clock jumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ClusterGen(u64);
+
+/// Monotonic generation of local pause commands, independent of clock
+/// resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct PauseGen(u64);
+
+/// Whether a local pause may still be unreflected in the observed cluster.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OptimisticPause {
+    #[default]
+    None,
+    Pending(PauseGen),
+}
+
 /// A cluster and when Spotify sent it, by the wall clock: `Instant` stands
 /// still while the machine sleeps.
 struct Seen {
     cluster: Cluster,
     at: SystemTime,
-    /// When this session last sent a pause that the cluster may not show, so
-    /// the player may no longer play.
-    pause_sent: Option<Instant>,
+    cluster_gen: ClusterGen,
+    next_pause: PauseGen,
+    pause: OptimisticPause,
 }
 
 impl Seen {
-    fn now(cluster: Cluster) -> Self {
+    fn new(cluster: Cluster) -> Self {
         Self {
             cluster,
             at: SystemTime::now(),
-            pause_sent: None,
+            cluster_gen: ClusterGen(0),
+            next_pause: PauseGen(0),
+            pause: OptimisticPause::None,
         }
     }
 
-    /// The last pause, unless it is `known`, the last one at an earlier time.
-    fn newer_pause(&self, known: Option<Instant>) -> Option<Instant> {
-        self.pause_sent.filter(|sent| Some(*sent) != known)
+    /// Replaces the cluster with a fresh push from Spotify, superseding any
+    /// earlier optimistic pause.
+    fn receive_cluster(&mut self, cluster: Cluster) {
+        self.cluster = cluster;
+        self.at = SystemTime::now();
+        self.cluster_gen = ClusterGen(self.cluster_gen.0.wrapping_add(1));
+        self.pause = OptimisticPause::None;
+    }
+
+    /// Records a local pause, advancing the monotonic generation so concurrent
+    /// reads or starts cannot clear it.
+    fn mark_pause_sent(&mut self) {
+        self.next_pause = PauseGen(self.next_pause.0.wrapping_add(1));
+        self.pause = OptimisticPause::Pending(self.next_pause);
+    }
+
+    /// Clears a pending pause unless a newer one was sent after `known`.
+    fn clear_pause_up_to(&mut self, known: PauseGen) {
+        match self.pause {
+            OptimisticPause::Pending(sent) if sent <= known => {
+                self.pause = OptimisticPause::None;
+            }
+            OptimisticPause::None | OptimisticPause::Pending(_) => {}
+        }
+    }
+
+    /// Installs a refreshed cluster unless a push arrived since `before`,
+    /// preserving any pause sent after `known`.
+    fn install_refresh(&mut self, before: ClusterGen, known: PauseGen, cluster: Cluster) {
+        if self.cluster_gen == before {
+            self.cluster = cluster;
+            self.at = SystemTime::now();
+            self.cluster_gen = ClusterGen(self.cluster_gen.0.wrapping_add(1));
+            self.clear_pause_up_to(known);
+        }
     }
 
     /// A time in the future means the clock was moved, so the age is unknown.
@@ -113,13 +165,21 @@ impl Observer {
 
     fn new(cluster: Cluster) -> Self {
         Self {
-            seen: Mutex::new(Seen::now(cluster)),
+            seen: Mutex::new(Seen::new(cluster)),
             refresh: tokio::sync::Mutex::default(),
         }
     }
 
     fn seen(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn receive_cluster(&self, cluster: Cluster) {
+        self.seen().receive_cluster(cluster);
+    }
+
+    fn mark_pause_sent(&self) {
+        self.seen().mark_pause_sent();
     }
 
     /// The cluster while it is recent enough to act on.
@@ -139,18 +199,13 @@ impl Observer {
         }
         let (before, known) = {
             let seen = self.seen();
-            (seen.at, seen.pause_sent)
+            (seen.cluster_gen, seen.next_pause)
         };
         let cluster = read().await?;
         let mut seen = self.seen();
-        // A push that came during the read is newer than its answer.
-        if seen.at == before {
-            // Its answer may be older than a pause sent during the read.
-            *seen = Seen {
-                pause_sent: seen.newer_pause(known),
-                ..Seen::now(cluster)
-            };
-        }
+        // A push that came during the read is newer than its answer, and a
+        // pause sent during the read may be newer than the answer.
+        seen.install_refresh(before, known, cluster);
         Ok(seen.cluster.clone())
     }
 
@@ -158,17 +213,18 @@ impl Observer {
     /// with no pause sent since can say so.
     fn plays_already(&self, device_id: &str) -> bool {
         let seen = self.seen();
-        seen.is_recent() && seen.pause_sent.is_none() && is_playing_on(&seen.cluster, device_id)
+        seen.is_recent()
+            && matches!(seen.pause, OptimisticPause::None)
+            && is_playing_on(&seen.cluster, device_id)
     }
 
     /// Runs `start`, a command that starts playback. Once Spotify takes it, a
     /// pause sent before it no longer counts; one sent meanwhile still does.
     async fn starting<T, E>(&self, start: impl Future<Output = Result<T, E>>) -> Result<T, E> {
-        let known = self.seen().pause_sent;
+        let known = self.seen().next_pause;
         let started = start.await;
         if started.is_ok() {
-            let mut seen = self.seen();
-            seen.pause_sent = seen.newer_pause(known);
+            self.seen().clear_pause_up_to(known);
         }
         started
     }
@@ -258,7 +314,7 @@ async fn follow<R, F>(
             return;
         };
         if let Some(cluster) = cluster {
-            *observer.seen() = Seen::now(cluster);
+            observer.receive_cluster(cluster);
         }
     }
 }
@@ -654,7 +710,7 @@ pub async fn pause(session: &SpotifySession, query: Query<'_>) -> anyhow::Result
     let target = resolve_target(session, query).await?;
     let pause_sent = || {
         if let Some(observer) = &target.observer {
-            observer.seen().pause_sent = Some(Instant::now());
+            observer.mark_pause_sent();
         }
     };
     // Before, for a play that comes while the pause is on its way, and after,
@@ -1251,13 +1307,28 @@ mod tests {
 
         let observer = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE);
         let pushed = || async {
-            *observer.seen() = Seen::now(playing_on("tv"));
+            observer.receive_cluster(playing_on("tv"));
             Ok(playing_on("speaker"))
         };
         let cluster = observer.cluster_or(pushed).await.unwrap();
         assert_eq!(
             cluster.active_device_id, "tv",
             "a push during the read wins"
+        );
+
+        // Even if the wall clock did not advance (or jumped back to `before`),
+        // the monotonic cluster generation still lets the push win.
+        let observer = observer_seen(playing_on("phone"), CLUSTER_MAX_AGE);
+        let before_at = observer.seen().at;
+        let same_tick_push = || async {
+            observer.receive_cluster(playing_on("tv"));
+            observer.seen().at = before_at;
+            Ok(playing_on("speaker"))
+        };
+        let cluster = observer.cluster_or(same_tick_push).await.unwrap();
+        assert_eq!(
+            cluster.active_device_id, "tv",
+            "generation distinguishes a push even with identical wall-clock timestamp"
         );
 
         observer.seen().at = SystemTime::now() + CLUSTER_MAX_AGE;
@@ -1305,7 +1376,7 @@ mod tests {
         assert!(pause(&session, query).await.is_err());
         assert!(play(&session, query, None).await.is_err());
 
-        *observer.seen() = Seen::now(playing_on("phone"));
+        observer.receive_cluster(playing_on("phone"));
         assert!(play(&session, query, None).await.is_ok(), "a newer report");
     }
 
@@ -1332,13 +1403,12 @@ mod tests {
     #[tokio::test]
     async fn a_start_that_spotify_took_outdates_only_the_pauses_before_it() {
         let observer = Observer::new(playing_on("phone"));
-        let pause = || observer.seen().pause_sent = Some(Instant::now());
-        pause();
+        observer.mark_pause_sent();
         let failed = observer.starting(async { Err::<(), _>("offline") });
         assert!(failed.await.is_err());
         assert!(!observer.plays_already("phone"), "nothing was started");
         let paused_meanwhile = observer.starting(async {
-            pause();
+            observer.mark_pause_sent();
             Ok::<_, ()>(())
         });
         paused_meanwhile.await.unwrap();
@@ -1403,6 +1473,9 @@ mod tests {
                     "spotify::abc",
                     "https://open.spotify.com/track/abc",
                     "track:abc",
+                    "spotify:/\0:_ł",
+                    "spotify:track:a/b",
+                    "spotify:track:a\nb",
                 ],
             );
             let mode = rng.random_range(0..5);
@@ -1492,19 +1565,17 @@ mod tests {
 
         prop::check_async("player_observer_pause_sm", 64, async |rng, case| {
             let observer = Observer::new(playing_on("phone"));
-            let base = Instant::now();
             let mut pause_active = false;
             for step in 1u64..=16 {
-                let tick = base + Duration::from_millis(step);
-                match rng.random_range(0..5) {
+                match rng.random_range(0..6) {
                     // User pauses: local pause is now active.
                     0 => {
-                        observer.seen().pause_sent = Some(tick);
+                        observer.mark_pause_sent();
                         pause_active = true;
                     }
                     // Dealer pushes a fresh cluster: supersedes any earlier pause.
                     1 => {
-                        *observer.seen() = Seen::now(playing_on("phone"));
+                        observer.receive_cluster(playing_on("phone"));
                         pause_active = false;
                     }
                     // A stale refresh reads the cluster, optionally racing with a pause.
@@ -1515,7 +1586,7 @@ mod tests {
                         let _ = obs
                             .cluster_or(|| async {
                                 if pause_during {
-                                    obs.seen().pause_sent = Some(tick);
+                                    obs.mark_pause_sent();
                                 }
                                 Ok(playing_on("phone"))
                             })
@@ -1523,13 +1594,34 @@ mod tests {
                             .unwrap();
                         pause_active = pause_during;
                     }
-                    // `starting` succeeds (optionally racing with a new pause during the call).
+                    // A stale refresh racing with a dealer push (and optional pause after push).
                     3 => {
+                        observer.seen().at = SystemTime::UNIX_EPOCH;
+                        let pause_after_push = rng.random_bool(0.5);
+                        let obs = &observer;
+                        let cluster = obs
+                            .cluster_or(|| async {
+                                obs.receive_cluster(playing_on("phone"));
+                                if pause_after_push {
+                                    obs.mark_pause_sent();
+                                }
+                                Ok(playing_on("stale-device"))
+                            })
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            cluster.active_device_id, "phone",
+                            "case {case} step {step}: push must win over refresh"
+                        );
+                        pause_active = pause_after_push;
+                    }
+                    // `starting` succeeds (optionally racing with a new pause during the call).
+                    4 => {
                         let pause_during = rng.random_bool(0.5);
                         let obs = &observer;
                         obs.starting(async {
                             if pause_during {
-                                obs.seen().pause_sent = Some(tick);
+                                obs.mark_pause_sent();
                             }
                             Ok::<_, ()>(())
                         })
@@ -1546,6 +1638,11 @@ mod tests {
                     observer.plays_already("phone"),
                     !pause_active,
                     "case {case} step {step}: pause_active={pause_active}"
+                );
+                assert_eq!(
+                    matches!(observer.seen().pause, OptimisticPause::Pending(_)),
+                    pause_active,
+                    "case {case} step {step}"
                 );
             }
         })
